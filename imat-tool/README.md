@@ -92,6 +92,34 @@ The source launchers support Linux (x86_64). Windows users should use the instal
   are checkpointed, so a stopped run resumes where it stopped.
 - Your system Python is never modified. To reset the environment, delete `.venv`.
 
+## iMAT-Extended: sparse MILP, resource controls and CPLEX Studio
+
+The original TROPPO iMAT formulation, bounds, objective and reaction extraction
+are retained. Sparse CSR storage is the default; the source of the pinned
+TROPPO generator is checked before using it. Set `IMAT_MATRIX_STORAGE=dense`
+for the original, memory-intensive reference path. SCIP, HiGHS and CBC
+receive the original MILP through native adapters; GLPK is not optimized
+when it is used as a builder for those adapters. CPLEX and Gurobi use their
+COBAMP solver interfaces. Different optimal reaction sets may exist.
+
+- Real solver workers are recycled after each completed sample. Checkpoints
+  are retained and reused only with matching solver, input and model identity.
+- The adaptive scheduler estimates 4 GiB per sparse worker (12 GiB in dense
+  mode), with a system reserve. These are planning estimates, not memory caps.
+- During a run, the log panel's **Advanced resource settings** can adjust
+  the worker cap, solver threads, RAM reserve, estimated worker RAM and
+  CPU target. Settings for a running solver are not changed retroactively.
+- With IBM CPLEX selected, use **Browse** to choose the root of an installed,
+  properly licensed CPLEX Optimization Studio and **Connect and verify**.
+  The Studio and Python API versions must match. If CPLEX was loaded,
+  configuration is deferred to the next full application startup. No
+  license key is bundled; Community Edition is too small for Human-GEM.
+
+Validation: portable scheduler/adapter/CPLEX configuration tests and small
+matrix equivalence checks are included. Run the actual sparse/dense GLPK
+toy regression in the pinned environment. Full Human-GEM benchmark and
+scientific validation of the integrated Windows build remain pending.
+
 ## Solver: use Gurobi if you can
 
 **GLPK (free) is supported but very slow on the full Human-GEM model; Gurobi is

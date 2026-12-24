@@ -16,6 +16,7 @@ from gui.jobs import JOBS, SESSION, Job, Session
 from gui.views import note, tag
 
 from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS, install_command, install_solver_package, solver_status
+from cplex_setup import configure_cplex, studio_candidates, last_setup_result
 import model_source  # noqa: E402  (repository root is on sys.path via gui.backend)
 
 APP_TITLE = "Human-GEM iMAT"
@@ -700,7 +701,91 @@ class Wizard:
                     ui.button("Install package", icon="download", on_click=install).props("outline").set_enabled(not locked and not JOBS.busy)
                     ui.label("Or install manually in the tool environment, restart, then check again:").classes("t-small")
                     ui.label(install_command(key)).classes("t-path break-all")
+                if key == "CPLEX" and not (status or {}).get("ready"):
+                    self.cplex_setup_box(locked, status)
                 ui.link("Solver documentation / license", OPTIONAL_SOLVERS[key]["url"], new_tab=True).classes("t-small")
+
+    def cplex_setup_box(self, locked: bool, status: dict | None) -> None:
+        previous = last_setup_result()
+        if previous and not previous.get("ready"):
+            ui.label("Last startup configuration: " + str(previous.get("message", ""))).classes("t-small")
+        elif previous:
+            ui.label("Startup configuration completed; run Check again to verify.").classes("t-small")
+        candidates = studio_candidates()
+        field = ui.input("CPLEX Studio installation folder",
+                         value=self.path_inputs.get("cplex_studio", candidates[0] if candidates else "")) \
+            .props("outlined dense").classes("w-full")
+        field.on_value_change(lambda e: self.path_inputs.__setitem__("cplex_studio", e.value or ""))
+        disabled = (locked or JOBS.busy or IS_FAKE or bool((status or {}).get("restart_required")))
+        field.set_enabled(not disabled)
+        if candidates:
+            ui.select(candidates, label="Detected Studio installations",
+                      on_change=lambda e: field.set_value(e.value)).classes("w-full").set_enabled(not disabled)
+
+        def browse() -> None:
+            # The app is served only on localhost; paths refer to the local machine.
+            with ui.dialog() as dialog, ui.card().classes("w-full"):
+                ui.label("Select CPLEX Studio installation folder").classes("t-h3")
+                path = ui.input("Folder", value=field.value or str(Path.home())).classes("w-full")
+                listing = ui.column().classes("w-full")
+
+                def navigate(value: str) -> None:
+                    path.set_value(value)
+                    listing.clear()
+                    with listing:
+                        try:
+                            current = Path(value).expanduser().resolve(strict=True)
+                            if not current.is_dir():
+                                raise ValueError("Not a folder")
+                            ui.button("Up one folder", icon="arrow_upward",
+                                      on_click=lambda: navigate(str(current.parent))).props("flat")
+                            dirs = sorted((p for p in current.iterdir() if p.is_dir()),
+                                          key=lambda p: p.name.lower())
+                            with ui.scroll_area().classes("w-full h-64"):
+                                for child in dirs:
+                                    ui.button(child.name, icon="folder",
+                                              on_click=lambda e, p=child: navigate(str(p))).props("flat").classes("w-full")
+                        except (OSError, ValueError) as exc:
+                            ui.label(str(exc)).classes("t-small")
+
+                with ui.row():
+                    ui.button("Open folder", on_click=lambda: navigate(path.value)).props("outline")
+                    def choose():
+                        field.set_value(path.value)
+                        dialog.close()
+                    ui.button("Use this folder", on_click=choose)
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
+                navigate(path.value)
+            dialog.open()
+
+        async def connect():
+            s = self.s
+            if (JOBS.busy or s.optional_installing or self.installing_gurobi or
+                    self.checking_optional or IS_FAKE or locked):
+                return
+            folder = field.value or ""
+            s.optional_installing = True
+            s.optional_solver_status.pop("CPLEX", None)
+            s.touch()
+            self.refresh()
+            try:
+                s.optional_solver_status["CPLEX"] = await run.io_bound(configure_cplex, folder)
+            except Exception as exc:
+                s.optional_solver_status["CPLEX"] = {"ready": False, "package": True,
+                    "title": "CPLEX configuration failed", "message": str(exc)}
+            finally:
+                s.optional_installing = False
+                s.touch()
+                self.refresh()
+
+        with ui.row().classes("gap-2 flex-wrap"):
+            ui.button("Browse", icon="folder_open", on_click=browse).props("outline").set_enabled(not disabled)
+            ui.button("Connect and verify", icon="fact_check", on_click=connect).set_enabled(
+                not disabled and bool((status or {}).get("package")))
+        if not (status or {}).get("package"):
+            ui.label("Install the Python package first, then restart iMAT.").classes("t-small")
+        ui.label("Uses your existing academic/commercial Studio installation. Matching Python API and "
+                 "Studio versions are required. No license file is uploaded.").classes("t-small")
 
     async def check_optional_solver(self, key: str) -> None:
         s = self.s

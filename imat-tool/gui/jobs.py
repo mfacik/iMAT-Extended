@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from gui.backend import RESULTS_ROOT, UPLOADS_ROOT, core
 from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS
+from live_resources import LiveResources
 
 STAGES_BASELINE = ("prepare", "score", "imat", "statistics", "plots")
 STAGES_TARGET = ("zeroing", "score", "imat", "statistics")
@@ -147,6 +148,7 @@ class Job:
     log_file: Path | None = None
     workers: int | None = None              # peak count, parsed from the core's log
     resources: str = ""                     # latest adaptive scheduler telemetry
+    live_resources: LiveResources = field(default_factory=LiveResources)
 
     @property
     def running(self) -> bool:
@@ -249,6 +251,7 @@ class JobManager:
                     job.stage_done.add(stage)
 
         ctx = core.RunContext(log=log, progress=progress, cancel=job.cancel, results_root=RESULTS_ROOT)
+        ctx.live_resources = job.live_resources
 
         def runner() -> None:
             try:

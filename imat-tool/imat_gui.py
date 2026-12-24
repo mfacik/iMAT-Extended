@@ -43,6 +43,9 @@ def main(argv: list[str] | None = None) -> None:
     if not frozen and venv_python.is_file() and Path(sys.prefix).resolve() != (ROOT / ".venv").resolve():
         # Same private environment as the terminal tool (bootstrap.py creates it on first launch).
         os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    if os.environ.get("IMAT_GUI_FAKE") != "1":
+        from cplex_setup import apply_pending_setup
+        apply_pending_setup()
     try:
         import nicegui  # noqa: F401
     except ImportError:

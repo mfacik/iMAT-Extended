@@ -433,6 +433,7 @@ class RunPanel:
             self.cancel_row = ui.row().classes("items-center gap-2 w-full flex-wrap")
             with ui.expansion("Run log", icon="terminal", value=bool(job and job.running)).classes("w-full") as self.log_box:
                 self.log = ui.log(max_lines=2000).classes("console")
+            self._advanced(job)
         self._render_cancel()
         # The timer lives outside refreshable containers (timer_parent) so a refresh never deletes
         # it mid-tick; tick() cancels it once this panel's elements are gone.
@@ -442,6 +443,44 @@ class RunPanel:
         else:
             self.timer = ui.timer(0.4, self.tick)
         self.tick()
+
+    def _advanced(self, job) -> None:
+        from live_resources import ResourceSettings
+        from resource_manager import cpu_slots
+        current = job.live_resources.get() if job else None
+        default = current or ResourceSettings(workers=SESSION.workers or 0)
+        with ui.expansion("Advanced resource settings", icon="tune").classes("w-full") as self.advanced:
+            ui.label("Applies to this run. Active samples finish normally; new workers use updated settings. "
+                     "The memory estimate is an admission estimate, not a RAM limit.").classes("t-small")
+            with ui.row().classes("w-full gap-3 flex-wrap"):
+                workers = ui.number("Max workers (0 = auto)", value=default.workers, min=0,
+                                    max=cpu_slots(), step=1).props("outlined dense")
+                threads = ui.number("Threads per new worker (0 = auto)", value=default.threads, min=0,
+                                    max=cpu_slots(), step=1).props("outlined dense")
+                reserve = ui.number("RAM reserve (GiB)", value=default.reserve_gib, min=.25,
+                                    max=1024, step=.25).props("outlined dense")
+                estimate = ui.number("Estimated RAM/worker (GiB)", value=default.estimate_gib, min=.25,
+                                     max=1024, step=.25).props("outlined dense")
+                cpu = ui.number("CPU target (%)", value=default.cpu_target, min=20,
+                                max=100, step=5).props("outlined dense")
+            def apply():
+                active = JOBS.current
+                if active is not job or active is None or not active.running:
+                    ui.notify("No active run to update.", type="warning")
+                    return
+                try:
+                    if not float(workers.value).is_integer() or not float(threads.value).is_integer():
+                        raise ValueError("Worker and thread limits must be whole numbers.")
+                    settings = ResourceSettings(int(workers.value), int(threads.value),
+                                               float(reserve.value), float(estimate.value), float(cpu.value))
+                    active.live_resources.apply(settings)
+                    ui.notify("Settings submitted; new worker allocations will update.", type="positive")
+                except (TypeError, ValueError) as exc:
+                    ui.notify(str(exc), type="warning")
+            ui.button("Apply resource settings", icon="check", on_click=apply).props("outline")
+            ui.label("Lower estimates or reserves can cause memory exhaustion. CPU target affects additional "
+                     "workers, not the speed of a running solver.").classes("t-small")
+        self.advanced.set_visibility(bool(job and job.running))
 
     def _render_cancel(self, confirm: bool = False) -> None:
         self.cancel_row.clear()
@@ -500,6 +539,7 @@ class RunPanel:
             status = "Stopping…"
         self.status.text = status
         self.resources.text = job.resources if job.stage == "imat" else ""
+        self.advanced.set_visibility(job.running and not job.cancel.is_set())
         cancelling = job.running and job.cancel.is_set()
         if self.last_status != job.status or cancelling != getattr(self, "_cancelling", False):
             changed = self.last_status is not None and self.last_status != job.status

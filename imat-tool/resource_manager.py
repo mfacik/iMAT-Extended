@@ -104,8 +104,8 @@ class Policy:
 def make_policy(tasks, requested, solver, state, slots=None):
     slots = cpu_slots() if slots is None else max(1, slots)
     cap = min(tasks, slots, requested if requested is not None else slots)
-    defaults = {"GLPK": 12, "GUROBI": 12, "MOCK": 0.25}  # conservative dense allocation estimate
-    estimate_gib = float(os.environ.get("IMAT_WORKER_RAM_GIB", defaults.get(solver, 12)))
+    default_estimate = 0.25 if solver == "MOCK" else (12 if os.environ.get("IMAT_MATRIX_STORAGE", "sparse").strip().lower() == "dense" else 4)
+    estimate_gib = float(os.environ.get("IMAT_WORKER_RAM_GIB", default_estimate))
     if not 0.25 <= estimate_gib <= 1024:
         raise ValueError("IMAT_WORKER_RAM_GIB must be between 0.25 and 1024")
     estimate = int(estimate_gib * GIB)
@@ -123,6 +123,18 @@ def make_policy(tasks, requested, solver, state, slots=None):
         cap = min(cap, feasible)
         threads = max(1, slots//max(1, cap))
     return Policy(max(1, cap), threads, estimate, reserve, target)
+
+
+def live_policy(tasks, solver, state, settings, slots):
+    """Caps new work only; current optimizations keep their original threads."""
+    cap = min(tasks, slots, settings.workers or slots)
+    if state.available is None:
+        cap = 1
+    threads = 1
+    if solver in MULTI_THREAD_SOLVERS:
+        threads = min(slots, settings.threads or max(1, slots // cap))
+    return Policy(max(1, cap), threads, int(settings.estimate_gib * GIB),
+                  int(settings.reserve_gib * GIB), settings.cpu_target)
 
 
 def worker_memory(pid):
@@ -179,6 +191,8 @@ class Slot:
     task: int | None = None
     closing: bool = False
     assigned_at: float = 0.0
+    threads: int = 1
+    failure: str = ""
 
 
 def run_pool(task_count, command, *, solver, requested, cwd, ctx,
@@ -194,7 +208,12 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
         raise ValueError("No samples to dispatch")
     probe = probe or ResourceProbe()
     state = probe.read()
+    slots = cpu_slots() if slots is None else max(1, slots)
     policy = make_policy(task_count, requested, solver, state, slots)
+    control = getattr(ctx, "live_resources", None)
+    applied = control.get() if control is not None else None
+    if applied is not None:
+        policy = live_policy(task_count, solver, state, applied, slots)
     pending = deque(range(task_count))
     active: dict[int, Slot] = {}
     events = queue.Queue()
@@ -203,11 +222,14 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
     next_start = 0.0
     next_report = time.monotonic()
     next_probe = 0.0
+    waiting_memory = False
     ctx.log(f"Adaptive resources: max {policy.max_workers} workers; {policy.threads} solver thread(s)/worker; "
             f"estimated {policy.estimated_bytes/GIB:g} GiB/worker; reserve {policy.reserve_bytes/GIB:g} GiB; "
             f"CPU target {policy.cpu_target:g}%; {_describe(state)}")
     if state.available is not None and state.available < policy.reserve_bytes + policy.estimated_bytes:
-        ctx.log("Resource headroom is low; starting only one worker initially. A single solve can still exceed available RAM.")
+        ctx.log("Resource headroom is low. " + ("Waiting for sufficient memory; change Advanced settings or free RAM."
+                if control is not None and solver != "MOCK" else
+                "Starting only one worker initially. A single solve can still exceed available RAM."))
     ctx.report("imat", 0, task_count)
 
     def forward(stream, number):
@@ -229,7 +251,7 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
         process = subprocess.Popen(command(serial), cwd=cwd, env=env, stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    bufsize=1, preexec_fn=preexec())
-        active[serial] = Slot(process)
+        active[serial] = Slot(process, threads=policy.threads)
         register(process)
         threading.Thread(target=forward, args=(process.stdout, serial), daemon=True).start()
         peak = max(peak, len(active))
@@ -248,9 +270,19 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
             if now >= next_probe:
                 state = probe.read()
                 next_probe = now + 1.0
+            if control is not None:
+                settings = control.get()
+                if settings is not None and settings != applied:
+                    applied = settings
+                    policy = live_policy(task_count, solver, state, settings, slots)
+                    ctx.log(f"Live resource settings applied: max {policy.max_workers} worker(s); "
+                            f"{policy.threads} threads per NEW worker; reserve {policy.reserve_bytes/GIB:g} GiB; "
+                            f"estimate {policy.estimated_bytes/GIB:g} GiB; CPU target {policy.cpu_target:g}%. "
+                            "Active solves are not interrupted.")
+                    waiting_memory = False
             for slot in list(active.values()):
                 if slot.ready and slot.task is None and not slot.closing:
-                    if not pending:
+                    if not pending or sum(not s.closing for s in active.values()) > policy.max_workers:
                         close(slot)
                     else:
                         # Loaded worker can proceed without spawning another model.
@@ -267,8 +299,18 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
             busy = sum(s.task is not None for s in active.values())
             idle = sum(s.ready and s.task is None and not s.closing for s in active.values())
             if pending and not active:
-                launch()  # One worker can still run on resource-probe failure.
+                insufficient = (control is not None and solver != "MOCK" and state.available is not None
+                                and state.available < policy.reserve_bytes + policy.estimated_bytes)
+                if insufficient:
+                    if not waiting_memory:
+                        ctx.log(f"Waiting for RAM: need {((policy.reserve_bytes+policy.estimated_bytes)/GIB):g} GiB "
+                                f"estimated headroom; {_describe(state)}. Free memory, adjust Advanced settings, or cancel.")
+                        waiting_memory = True
+                else:
+                    waiting_memory = False
+                    launch()  # Unknown memory: allow only a single worker.
             elif (pending and not starting and not idle and len(active) < policy.max_workers
+                  and sum(s.threads for s in active.values()) + policy.threads <= slots
                   and not any(s.closing for s in active.values())
                   and now >= next_start and policy.can_add(state, sum(
                       max(0, policy.estimated_bytes-worker_memory(s.process.pid)) for s in active.values()))):
@@ -279,6 +321,7 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
                         f"{_describe(state)}" + (f"; worker elapsed {durations}" if durations else ""))
                 next_report = now + report_interval
             if not active:
+                time.sleep(.2)
                 continue
             try:
                 number, line = events.get(timeout=0.2)
@@ -292,6 +335,9 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
                 unregister(slot.process)
                 del active[number]
                 if code != 0 or not slot.closing or slot.task is not None:
+                    if slot.failure:
+                        raise RuntimeError(f"iMAT worker {number} exited unexpectedly (code {code}): "
+                                           f"{slot.failure}. Finished checkpoints retained.")
                     raise RuntimeError(f"iMAT worker {number} exited unexpectedly (code {code}); finished checkpoints retained.")
             elif line == "IMAT_POOL_READY":
                 if slot.ready:
@@ -312,6 +358,8 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
                     close(slot)
                     ctx.log(f"Worker {number}: sample completed; recycling process to release dense MILP memory.")
             else:
+                if "MemoryError" in line or "Unable to allocate" in line or "Out of memory" in line:
+                    slot.failure = "insufficient RAM/commit during MILP construction or solving: " + line.strip()[:500]
                 ctx.log(f"[worker {number}] {line}")
         if len(done) != task_count:
             raise RuntimeError("Incomplete adaptive worker results")

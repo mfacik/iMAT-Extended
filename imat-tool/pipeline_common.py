@@ -220,8 +220,9 @@ def mock_imat_kept(values: np.ndarray, fingerprint: str) -> np.ndarray:
 class _LoggedDenseIMAT(IMAT):
     """Delegate formulation, MILP creation, solving and reaction selection to TROPPO.
 
-    Original matrix generation and reaction extraction are unchanged. Optional
-    native adapters optimize the original matrix; CPLEX uses COBAMP directly.
+    Original generator and reaction extraction are unchanged. Sparse storage
+    redirects only matrix assembly and coefficient transfer; dense is the
+    reference mode. Optional native adapters optimize the same MILP.
     """
     def __init__(self, S, lb, ub, properties, solver, log):
         super().__init__(S, lb, ub, properties)
@@ -229,11 +230,22 @@ class _LoggedDenseIMAT(IMAT):
         self._imat_log = log
 
     def generate_imat_problem(self, S, lb, ub, high_idx, low_idx, epsilon):
-        self._imat_log("Building original TROPPO dense MILP...")
-        optimizer, system = super().generate_imat_problem(S, lb, ub, high_idx, low_idx, epsilon)
+        storage = os.environ.get("IMAT_MATRIX_STORAGE", "sparse").strip().lower()
+        if storage == "sparse":
+            from sparse_troppo import build_sparse_problem
+            self._imat_log("Building original TROPPO MILP using sparse storage...")
+            optimizer, system = build_sparse_problem(
+                IMAT.generate_imat_problem, S, lb, ub, high_idx, low_idx, epsilon)
+            self._imat_log(f"Original MILP: {system.S.shape[0]} rows, {system.S.shape[1]} variables, "
+                           f"{system.S.nnz} nonzero coefficients (CSR storage).")
+        elif storage == "dense":
+            self._imat_log("Building original TROPPO dense MILP (reference mode)...")
+            optimizer, system = super().generate_imat_problem(S, lb, ub, high_idx, low_idx, epsilon)
+        else:
+            raise ValueError("IMAT_MATRIX_STORAGE must be sparse or dense")
         if self._selected_solver in NATIVE_ADAPTERS:
             from native_milp import NativeOptimizer
-            self._imat_log("Original dense MILP constructed with COBAMP/GLPK; no GLPK optimization will be run.")
+            self._imat_log("Original MILP constructed with COBAMP/GLPK; no GLPK optimization will be run.")
             return NativeOptimizer(system, self._selected_solver, self._imat_log), system
         if self._selected_solver in {"GUROBI", "CPLEX"} and os.environ.get("IMAT_SOLVER_THREADS"):
             system.set_number_of_threads(int(os.environ["IMAT_SOLVER_THREADS"]))
@@ -241,7 +253,7 @@ class _LoggedDenseIMAT(IMAT):
             system.model.configuration.verbosity = 3
         except Exception as exc:
             self._imat_log(f"Solver verbosity unavailable: {exc}")
-        self._imat_log(f"{self._selected_solver} optimization started (original TROPPO dense)")
+        self._imat_log(f"{self._selected_solver} optimization started (original TROPPO; {storage} storage)")
         return optimizer, system
 
 
@@ -254,7 +266,7 @@ def _solve_original_imat(S, lb, ub, values, cutoffs, solver, log=print):
     started = time.monotonic()
     kept = np.asarray(algorithm.run(), dtype=int)
     status = algorithm.sol.status()
-    log(f"{solver} dense iMAT returned after {time.monotonic()-started:.1f} s: {status}")
+    log(f"{solver} iMAT returned after {time.monotonic()-started:.1f} s: {status}")
     if status != "optimal":
         raise RuntimeError(f"TROPPO iMAT status={status}")
     objective = float(algorithm.sol.objective_value())

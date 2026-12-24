@@ -41,6 +41,13 @@ class Problem:
         return p
 
     def rows(self):
+        from scipy import sparse
+        if sparse.issparse(self.A):
+            matrix = self.A.tocsr(copy=False)
+            for i in range(matrix.shape[0]):
+                start, stop = matrix.indptr[i:i+2]
+                yield i, matrix.indices[start:stop], matrix.data[start:stop]
+            return
         for i, row in enumerate(self.A):
             idx = np.flatnonzero(row)
             yield i, idx, row[idx]
@@ -166,7 +173,7 @@ class NativeOptimizer:
 
     def optimize(self):
         p = Problem.from_system(self.system)
-        self.log(f"Transferring original dense MILP to {self.solver}: {p.A.shape[0]} rows, {p.A.shape[1]} variables.")
+        self.log(f"Transferring original MILP to {self.solver}: {p.A.shape[0]} rows, {p.A.shape[1]} variables.")
         fn = {"SCIP": _scip, "HIGHS": _highs, "CBC": _cbc}[self.solver]
         x, objective = fn(p)
         validated = p.validate(x, float(objective))

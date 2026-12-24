@@ -15,7 +15,7 @@ OPTIONAL_SOLVERS = {
               "url": "https://www.ibm.com/products/ilog-cplex-optimization-studio"},
     "SCIP": {"name": "SCIP", "package": "pyscipopt", "module": "pyscipopt",
              "title": "SCIP (free, optional)",
-             "description": "Open-source MILP solver. Uses the original dense TROPPO problem through a new adapter.",
+             "description": "Open-source MILP solver. Uses the original TROPPO MILP through a native adapter.",
              "url": "https://scipopt.org/"},
     "HIGHS": {"name": "HiGHS", "package": "highspy", "module": "highspy",
               "title": "HiGHS (free, optional)",

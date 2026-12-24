@@ -1,4 +1,13 @@
 """Small GLPK regression test in the installed iMAT environment."""
+import os
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    os.environ["SYMPY_USE_CACHE"] = "no"
+    os.environ["IMAT_MATRIX_STORAGE"] = "dense"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import numpy as np
 from troppo.methods.reconstruction.imat import IMAT, IMATProperties
 from pipeline_common import _solve_original_imat, selected_solver
