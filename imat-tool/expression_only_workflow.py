@@ -35,7 +35,7 @@ def load_metadata_table(path: Path) -> pd.DataFrame:
     if not path.is_file():
         raise InputError(f"Sample metadata not found: {path}")
     try:
-        groups = pd.read_csv(path, sep="\t")
+        groups = pd.read_csv(path, sep="\t", dtype=str)
     except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as exc:
         raise InputError(f"Sample metadata could not be read as a tab-separated table: {exc}") from exc
     if groups.columns.tolist() != ["sample_id", "group"]:
@@ -383,6 +383,20 @@ def write_statistics(output: Path, matrix: pd.DataFrame, groups: pd.DataFrame,
 
     ctx.log("Running the reporter-like Python method (1,000 permutations)...")
     run_reporter_like(reporter_source, annotation, output / "reporter", SEED, reaction_filter)
+    reporter = reporter_table(output)
+    reporter.to_csv(output / "reporter" / "reporter_like_all_pathways.tsv", sep="\t", index=False)
+    undefined = int(reporter.reporter_p_corrected.isna().sum())
+    if undefined:
+        distinct = selected.loc[selected.p_value.lt(0.05), "p_value"].nunique()
+        ctx.log(f"Warning: {undefined} of {len(reporter)} reporter-like subsystems have no defined corrected "
+                f"p-value. The altered reactions have {distinct} distinct Fisher p-value(s), so permuting them "
+                "cannot change any subsystem score. Use more samples per group for a pathway-level test.")
+    ctx.report("statistics", 2, 2)
+    return fisher, reporter
+
+
+def reporter_table(output: Path) -> pd.DataFrame:
+    """reporter/reporter_like.tsv with readable column names and BH over the defined corrected p-values."""
     archived = pd.read_csv(output / "reporter" / "reporter_like.tsv", sep="\t")
     reporter = archived.rename(columns={
         "SUBSYSTEM": "subsystem", "freq": "reaction_count", "zsum": "z_sum",
@@ -397,9 +411,7 @@ def write_statistics(output: Path, matrix: pd.DataFrame, groups: pd.DataFrame,
     if finite.any():
         reporter.loc[finite, "reporter_p_adjusted_bh"] = _bh(
             reporter.loc[finite, "reporter_p_corrected"].to_numpy(dtype=float))
-    reporter.to_csv(output / "reporter" / "reporter_like_all_pathways.tsv", sep="\t", index=False)
-    ctx.report("statistics", 2, 2)
-    return fisher, reporter
+    return reporter
 
 
 def reporter_input_count(output: Path) -> int:
@@ -415,19 +427,21 @@ def headline_counts(fisher: pd.DataFrame, reporter: pd.DataFrame, reaction_filte
     if reaction_filter == "bh":
         counts["fisher_bh_p_lt_0_05"] = int(fisher.p_adjusted_bh.lt(0.05).sum())
     counts["reporter_corrected_p_lt_0_05"] = int(reporter.reporter_p_corrected.lt(0.05).sum())
+    counts["reporter_corrected_p_undefined"] = int(reporter.reporter_p_corrected.isna().sum())
     return counts
 
 
 def headline_lines(counts: dict[str, object], case_label: str, control_label: str) -> str:
-    if counts["reaction_filter"] == "bh":
-        fisher = (f"Fisher reactions ({case_label} versus {control_label}): raw p < 0.05 = "
-                  f"{counts['fisher_raw_p_lt_0_05']}; BH-adjusted p < 0.05 = {counts['fisher_bh_p_lt_0_05']}\n"
-                  "Reporter-like input: reactions with BH-adjusted p < 0.05 (optional, not recommended)\n")
-    else:
-        fisher = (f"Fisher reactions ({case_label} versus {control_label}): raw p < 0.05 = "
-                  f"{counts['fisher_raw_p_lt_0_05']}\n"
-                  "Reporter-like input: reactions with raw p < 0.05\n")
-    return fisher + f"Reporter-like pathways: corrected p < 0.05 = {counts['reporter_corrected_p_lt_0_05']}\n"
+    bh = counts["reaction_filter"] == "bh"
+    return (f"Fisher reactions ({case_label} versus {control_label}): raw p < 0.05 = {counts['fisher_raw_p_lt_0_05']}"
+            + (f"; BH-adjusted p < 0.05 = {counts['fisher_bh_p_lt_0_05']}" if bh else "")
+            + "\nReporter-like input: reactions with "
+            + ("BH-adjusted p < 0.05 (optional, not recommended)" if bh else "raw p < 0.05")
+            + f"\nReporter-like pathways: corrected p < 0.05 = {counts['reporter_corrected_p_lt_0_05']}\n"
+            + (f"Reporter-like pathways with an undefined corrected p: {counts['reporter_corrected_p_undefined']} "
+               "(every altered reaction had the same Fisher p-value, so permutation cannot test them; "
+               "this is a sample-size limit, not a negative result)\n"
+               if counts.get("reporter_corrected_p_undefined") else ""))
 
 
 def info_counts(counts: dict[str, object]) -> dict[str, object]:

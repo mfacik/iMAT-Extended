@@ -105,20 +105,20 @@ def test_invalid_reaction_filter():
 def test_resolve_workers(monkeypatch):
     import expression_only_workflow as workflow
     monkeypatch.delenv("IMAT_WORKERS", raising=False)
-    monkeypatch.setattr(workflow, "available_memory", lambda: 16 * 1024 ** 3)
-    assert workflow.resolve_workers() == 2
-    monkeypatch.setattr(workflow, "available_memory", lambda: 6 * 1024 ** 3)
-    assert workflow.resolve_workers() == 1
-    monkeypatch.setattr(workflow, "available_memory", lambda: None)
-    assert workflow.resolve_workers() == 1  # unknown memory -> safe single worker
+    assert workflow.resolve_workers() is None
+    for mode in ("auto", "adaptive"):
+        monkeypatch.setenv("IMAT_WORKERS", mode)
+        assert workflow.resolve_workers() is None
     monkeypatch.setenv("IMAT_WORKERS", "1")
     assert workflow.resolve_workers() == 1
     assert workflow.resolve_workers(2) == 2
+    assert workflow.resolve_workers(4) == 4
     monkeypatch.setenv("IMAT_WORKERS", "x")
     with pytest.raises(InputError):
         workflow.resolve_workers()
-    with pytest.raises(InputError):
-        workflow.resolve_workers(3)
+    for invalid in (0, -1, True, 1.5):
+        with pytest.raises(InputError):
+            workflow.resolve_workers(invalid)
 
 
 def test_split_samples():

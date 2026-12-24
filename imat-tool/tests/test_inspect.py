@@ -225,8 +225,10 @@ def test_mock_requires_env(monkeypatch):
     monkeypatch.delenv("IMAT_ALLOW_MOCK", raising=False)
     with pytest.raises(InputError, match="IMAT_ALLOW_MOCK=1"):
         imat_core.run_expression_only({}, "x", "MOCK", None)
-    with pytest.raises(InputError, match="GUROBI or GLPK"):
-        imat_core.check_solver("CPLEX")
+    with pytest.raises(InputError, match="Choose one of"):
+        imat_core.check_solver("INVALID_SOLVER")
+    for solver in ("GUROBI", "GLPK", "SCIP", "HIGHS", "CBC", "CPLEX"):
+        assert imat_core.check_solver(solver) == solver
 
 
 def test_checkpoints_never_cross_solvers(tmp_path):

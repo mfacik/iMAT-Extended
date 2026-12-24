@@ -122,7 +122,7 @@ def test_progress_reached_imat_total(run):
     for stage in ("prepare", "score", "imat", "statistics", "plots"):
         assert stage in stages
     assert ("plots", 3, 3) in events
-    assert any("TROPPO iMAT" in line and line.startswith("[part ") for line in run["logs"])
+    assert any("TROPPO iMAT" in line and line.startswith("[worker ") for line in run["logs"])
 
 
 def test_target_zeroing(run):
