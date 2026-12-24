@@ -44,12 +44,23 @@ def shorten(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
-@lru_cache(maxsize=1)
 def reaction_subsystem_names() -> dict[str, str]:
-    """reaction_id -> subsystem name(s) from the bundled Human-GEM index."""
-    index = pd.read_csv(INDEX, sep="\t", compression="gzip", usecols=["reaction_id", "subsystems"])
+    """reaction_id -> subsystem name(s) from the index of the selected model (bundled Human-GEM by default)."""
+    from model_source import index_path
+    return _subsystem_names(index_path())
+
+
+@lru_cache(maxsize=4)
+def _subsystem_names(index_file: Path) -> dict[str, str]:
+    index = pd.read_csv(index_file, sep="\t", compression="gzip", usecols=["reaction_id", "subsystems"])
     return {str(reaction): ("" if pd.isna(names) else str(names).replace(";", " / "))
             for reaction, names in zip(index.reaction_id, index.subsystems)}
+
+
+def save_plot(fig: plt.Figure, path: Path) -> None:
+    fig.tight_layout()
+    fig.savefig(path, dpi=150, facecolor="white")
+    plt.close(fig)
 
 
 def finish(fig: plt.Figure, path: Path, title: str, subtitle: str | None = None, footnote: str | None = None,
@@ -182,16 +193,11 @@ def plot_reporter(reporter: pd.DataFrame, path: Path, input_reactions: int | Non
     with plt.rc_context(TILE):
         if valid.empty:
             fig, ax = plt.subplots(figsize=(WIDTH, 3.6))
-            headline = "No reporter-like pathway could be scored"
             if input_reactions == 0:
                 detail = f"No reaction had Fisher {rule}, so there was nothing to aggregate into subsystems."
-            elif len(reporter):
-                headline = "No reporter-like pathway could be tested"
-                detail = (f"Every altered reaction had the same Fisher p-value, so permutation cannot test any of "
-                          f"the {len(reporter)} subsystems. More samples per group are needed.")
             else:
                 detail = "No subsystem had enough altered reactions to be scored."
-            _empty_panel(ax, headline, detail)
+            _empty_panel(ax, "No reporter-like pathway could be scored", detail)
             finish(fig, path, "Reporter-like subsystem results", "This is an expected outcome, not an error.",
                    footnote)
             return

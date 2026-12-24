@@ -61,7 +61,7 @@ def ensure() -> Path:
     ships it pre-generated; otherwise it is cached in the writable state folder."""
     if PNG.is_file():
         return PNG
-    from common import CACHE, FROZEN
+    from app_paths import CACHE, FROZEN
     if FROZEN or not os.access(PNG.parent if PNG.parent.is_dir() else PNG.parent.parent, os.W_OK):
         cached = CACHE / PNG.name
         return cached if cached.is_file() else generate(cached)

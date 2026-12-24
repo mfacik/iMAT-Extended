@@ -8,13 +8,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from common import MODEL, RESULTS, normalise_gene_id, verify_model  # noqa: F401  (MODEL, RESULTS re-exported)
+from model_validation import verify_model
+
 
 ROOT = Path(__file__).resolve().parent
+from app_paths import RESULTS  # <tool folder>/results, or IMAT_HOME (AppImage)
 TOY = ROOT / "demo_data"
 TOY_EXPRESSION = TOY / "expression_10_control_10_ad.tsv.gz"
 TOY_METADATA = TOY / "metadata_10_control_10_ad.tsv"
+MODEL = ROOT / "model" / "Human-GEM-1.12.0.xml"
 INDEX = ROOT / "reference" / "model_index.tsv.gz"
+
+
+def normalise_gene_id(value: object) -> str:
+    """Use the same identifier normalization as the existing iMAT pipeline."""
+    return str(value).strip().removeprefix("G_").split(".", 1)[0]
 
 
 def quartiles(values: np.ndarray) -> tuple[float, float]:
@@ -25,11 +33,14 @@ def quartiles(values: np.ndarray) -> tuple[float, float]:
 
 
 def model_gene_ids() -> list[str]:
-    """Read genes from the committed index derived from verified Human-GEM."""
-    if not INDEX.is_file():
-        raise FileNotFoundError(f"Human-GEM gene index not found: {INDEX}")
+    """Read genes from the committed index derived from verified Human-GEM (or the selected custom model's index)."""
+    from model_source import index_path
+    index = index_path()
+    default = index == INDEX
+    if not index.is_file():
+        raise FileNotFoundError(f"Human-GEM gene index not found: {index}")
     genes: dict[str, None] = {}
-    with gzip.open(INDEX, "rt", encoding="utf-8", newline="") as stream:
+    with gzip.open(index, "rt", encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, delimiter="\t")
         if reader.fieldnames != ["reaction_id", "subsystems", "gene_ids"]:
             raise ValueError("Unexpected Human-GEM index header.")
@@ -37,8 +48,10 @@ def model_gene_ids() -> list[str]:
             for raw_gene in row["gene_ids"].split(";"):
                 if raw_gene:
                     genes[normalise_gene_id(raw_gene)] = None
-    if len(genes) != 3067:
+    if default and len(genes) != 3067:
         raise ValueError(f"Unexpected Human-GEM gene count: {len(genes)}")
+    if not genes:
+        raise ValueError("The selected model has no genes, so expression cannot be mapped to it.")
     return list(genes)
 
 
@@ -49,18 +62,15 @@ def ensure_toy_inputs() -> tuple[Path, Path]:
     return TOY_EXPRESSION, TOY_METADATA
 
 
-def next_run_dir(results_root: Path | None = None, kind: str = "step2") -> Path:
-    """Create and return the next free <results_root>/<kind>/run_NNN folder."""
-    parent = Path(results_root if results_root is not None else RESULTS) / kind
+def next_run_dir(results_root: Path | None = None) -> Path:
+    parent = Path(results_root if results_root is not None else RESULTS) / "step2"
     parent.mkdir(parents=True, exist_ok=True)
     for number in range(1, 10000):
         path = parent / f"run_{number:03d}"
-        try:
+        if not path.exists():
             path.mkdir()
             return path
-        except FileExistsError:
-            continue
-    raise RuntimeError(f"Too many {kind} runs in {parent}.")
+    raise RuntimeError("Too many Step 2 runs in results/step2.")
 
 
 def _header(path: Path) -> list[str]:
@@ -131,8 +141,13 @@ def validate_expression(path: Path) -> dict[str, object]:
 
 def process_expression(path: Path, results_root: Path | None = None) -> tuple[Path, dict[str, object]]:
     """Write separate protein-coding, cutoff and model-mapped files."""
-    if MODEL.is_file():
-        verify_model(MODEL)
+    from model_source import DEFAULT_MODEL, check_file, model_path
+    selected = model_path()
+    if selected.resolve() == DEFAULT_MODEL.resolve():
+        if MODEL.is_file():
+            verify_model(MODEL)
+    else:
+        check_file(selected)
     checked = validate_expression(path)
     clean, mapped = checked["clean"], checked["mapped"]
     low, high, shift = checked["low"], checked["high"], checked["shift"]

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import csv
-import inspect
 import math
+import os
 import re
 import subprocess
+import sys
+import inspect
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +18,20 @@ def fmt_int(value) -> str:
         return f"{int(value):,}"
     except (TypeError, ValueError):
         return "—"
+
+
+def fmt_num(value, digits: int = 3) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if math.isnan(number):
+        return "—"
+    if math.isinf(number):
+        return "∞" if number > 0 else "−∞"
+    if number != 0 and abs(number) < 1e-3:
+        return f"{number:.2e}"
+    return f"{number:.{digits}f}"
 
 
 def fmt_created(value) -> str:
@@ -44,6 +60,8 @@ def _number(text: str):
     try:
         value = float(text)
     except ValueError:
+        if text in {"True", "False"}:
+            return text
         return text
     if math.isnan(value):
         return None
@@ -54,7 +72,8 @@ def _number(text: str):
     return value
 
 
-def read_tsv(path: Path, sort_by: str | None = None, limit: int | None = None) -> tuple[list[str], list[dict]]:
+def read_tsv(path: Path, sort_by: str | None = None, limit: int | None = None,
+             ascending: bool = True) -> tuple[list[str], list[dict]]:
     """Read a TSV into (header, rows) with numbers converted; optionally sorted and cut."""
     path = Path(path)
     with path.open(encoding="utf-8", newline="") as stream:
@@ -65,7 +84,7 @@ def read_tsv(path: Path, sort_by: str | None = None, limit: int | None = None) -
         def key(row):
             value = row.get(sort_by)
             return (value is None or isinstance(value, str), value if isinstance(value, (int, float)) else 0)
-        rows.sort(key=key)
+        rows.sort(key=key, reverse=not ascending)
     if limit is not None:
         rows = rows[:limit]
     return header, rows
@@ -88,7 +107,13 @@ def min_fisher_p(n_case: int, n_control: int) -> float:
 
 
 def open_folder(path: Path) -> None:
-    subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    path = Path(path)
+    if sys.platform.startswith("win"):
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def zip_folder(folder: Path, destination_dir: Path) -> Path:

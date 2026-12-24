@@ -14,15 +14,6 @@ REPORTER_COLUMNS = ["SUBSYSTEM", "freq", "zsum", "p_path", "uncorrected_pvalue_p
                     "mean_correction", "sd_correction", "p_path_corrected", "pvalue_path_corrected"]
 PERMUTATIONS = 1000
 REACTION_FILTERS = {"raw": "p_value < 0.05", "bh": "p_adjusted_bh < 0.05"}
-# Relative permutation SD below which the corrected score is undefined (see run_reporter_like).
-DEGENERATE_SD_TOLERANCE = 1e-9
-
-
-def undefined_pathway_count(reporter: pd.DataFrame, column: str = "p_path_corrected") -> int:
-    """Scored subsystems whose permutation-corrected value is undefined (NaN)."""
-    if reporter.empty or column not in reporter.columns:
-        return 0
-    return int(pd.to_numeric(reporter[column], errors="coerce").isna().sum())
 
 
 def run_reporter_like(fisher_path: Path, annotation_path: Path, output: Path, seed: int,
@@ -74,14 +65,8 @@ def run_reporter_like(fisher_path: Path, annotation_path: Path, output: Path, se
                                           minlength=len(pathways)) / root_counts
         mean = permuted.mean(axis=0)
         sd = permuted.std(axis=0, ddof=1)
-        # When every input reaction has the same score (e.g. 4 vs 4 samples, where the smallest
-        # possible two-sided Fisher p is 0.0286 and every p < 0.05 equals it), permutation cannot
-        # change any subsystem score: sd is zero up to rounding noise and (observed - mean) / sd
-        # is a meaningless ratio of two rounding errors. Such subsystems get NaN, not a p-value.
-        degenerate = ~(sd > DEGENERATE_SD_TOLERANCE * np.maximum(1.0, np.abs(mean)))
         with np.errstate(divide="ignore", invalid="ignore"):
             corrected = (observed - mean) / sd
-        corrected[degenerate] = np.nan
         reporter = pd.DataFrame({
             "SUBSYSTEM": pathways, "freq": counts_array, "zsum": zsum,
             "p_path": observed, "uncorrected_pvalue_path": norm.cdf(-observed),

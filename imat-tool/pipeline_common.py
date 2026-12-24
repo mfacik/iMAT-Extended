@@ -5,7 +5,12 @@ import warnings
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
+
+# optlang 1.5.2 + SymPy 1.14 can reuse stale symbolic variables between models.
+# The private runtime startup hook also sets this before any imports.
+os.environ["SYMPY_USE_CACHE"] = "no"
 
 import cobra
 import numpy as np
@@ -15,13 +20,19 @@ from cobamp.core import linear_systems as cobamp_linear_systems
 from cobra.util.array import create_stoichiometric_matrix
 from scipy.stats import fisher_exact
 from troppo.methods.reconstruction.imat import IMAT, IMATProperties
+from solver_support import REAL_SOLVERS, NATIVE_ADAPTERS, canonical_solver
 
 
-from common import MODEL as MODEL_PATH, normalise_gene_id, verify_model
-from imat_core import mock_allowed
-
+ROOT = Path(__file__).resolve().parent
+from app_paths import RESULTS  # <tool folder>/results, or IMAT_HOME (AppImage)
+MODEL_PATH = ROOT / "model" / "Human-GEM-1.12.0.xml"
 SEED = 20261010
+IMAT_FORMULATION = "troppo_dense_v1"
 ESSENTIAL_BOUNDS = {"MAR09034": (None, -0.01), "MAR09048": (None, -0.01), "MAR13082": (0.0001, None)}
+
+
+def normalise_gene_id(value: object) -> str:
+    return str(value).strip().removeprefix("G_").split(".", 1)[0]
 
 
 def omitnan_min(values) -> float:
@@ -37,22 +48,23 @@ def omitnan_max(values) -> float:
 
 
 def selected_solver(solver: str | None = None) -> str:
-    """Use the selected Gurobi or GLPK interface for the current run.
+    """Use the selected native interface or GLPK as a non-solving TROPPO builder.
 
     MOCK (tests/GUI development only, needs IMAT_ALLOW_MOCK=1) uses GLPK for model
     loading and replaces only the TROPPO iMAT solve with a deterministic fake.
     """
-    solver = (solver if solver is not None else os.environ.get("IMAT_SOLVER", "GUROBI")).strip().upper()
+    solver = canonical_solver(solver if solver is not None else os.environ.get("IMAT_SOLVER", "GUROBI"))
     if solver == "MOCK":
-        if not mock_allowed():
+        if os.environ.get("IMAT_ALLOW_MOCK", "").strip() != "1":
             raise ValueError("The MOCK solver is only available when IMAT_ALLOW_MOCK=1.")
         if "GLPK" not in cobamp_linear_systems.SOLVER_INTERFACES:
             raise RuntimeError("GLPK is unavailable. Install its system library and swiglpk.")
         cobamp_linear_systems.CUSTOM_DEFAULT_SOLVER = "GLPK"
         return solver
-    if solver not in {"GUROBI", "GLPK"}:
-        raise ValueError("IMAT_SOLVER must be GUROBI or GLPK.")
-    if solver not in cobamp_linear_systems.SOLVER_INTERFACES:
+    if solver not in REAL_SOLVERS:
+        raise ValueError("Unknown solver: " + solver)
+    backend = "GLPK" if solver in NATIVE_ADAPTERS else solver
+    if backend not in cobamp_linear_systems.SOLVER_INTERFACES:
         if solver == "GUROBI":
             raise RuntimeError(
                 "Gurobi is unavailable. Install gurobipy==11.0.3 and activate a Gurobi "
@@ -60,24 +72,30 @@ def selected_solver(solver: str | None = None) -> str:
                 "model; Gurobi is strongly recommended. To use it, run with IMAT_SOLVER=GLPK; "
                 "alternate optimal reaction sets can differ from the Gurobi results."
             )
-        raise RuntimeError("GLPK is unavailable. Install its system library and swiglpk.")
-    cobamp_linear_systems.CUSTOM_DEFAULT_SOLVER = solver
+        if solver == "CPLEX":
+            raise RuntimeError("CPLEX optlang interface is unavailable. Install cplex in the tool environment and check its license.")
+        raise RuntimeError("GLPK builder is unavailable. Install its system library and swiglpk.")
+    cobamp_linear_systems.CUSTOM_DEFAULT_SOLVER = backend
     return solver
 
 
+def model_backend(solver: str) -> str:
+    """The optlang/cobra backend used to load the model for a solver name."""
+    solver = canonical_solver(solver)
+    return "glpk" if solver == "MOCK" or solver in NATIVE_ADAPTERS else solver.lower()
+
+
 def load_model(solver: str | None = None):
-    verify_model(MODEL_PATH)
+    """The selected model (bundled verified Human-GEM 1.12.0 unless IMAT_MODEL is set), see model_source."""
+    from model_source import ModelError, is_default, model_path, read_sbml, verify_selected
+    path = verify_selected(model_path())
     solver = selected_solver(solver)
-    cobra.Configuration().solver = "glpk" if solver == "MOCK" else solver.lower()
-    try:
-        model = cobra.io.read_sbml_model(str(MODEL_PATH))
-    except Exception as exc:
-        # cobra reports a Gurobi start failure (e.g. an expired license) as an invalid SBML model.
-        cause = exc.__cause__
-        if cause is not None and type(cause).__module__.startswith("gurobipy"):
-            raise RuntimeError(f"Gurobi could not start: {cause}. Check the Gurobi license (GRB_LICENSE_FILE "
-                               "or ~/gurobi.lic), or run with GLPK.") from exc
-        raise
+    cobra.Configuration().solver = model_backend(solver)
+    model = read_sbml(path)  # SBML text, not a file path: works in folders with non-English characters
+    missing = [reaction_id for reaction_id in ESSENTIAL_BOUNDS if reaction_id not in model.reactions]
+    if missing and not is_default(path):
+        raise ModelError("The selected model lacks reactions whose bounds this iMAT method fixes "
+                         f"({', '.join(missing)}). Use Human-GEM (1.12.0 or a release with these reaction IDs).")
     for reaction_id, (lower, upper) in ESSENTIAL_BOUNDS.items():
         reaction = model.reactions.get_by_id(reaction_id)
         if lower is not None:
@@ -199,28 +217,80 @@ def mock_imat_kept(values: np.ndarray, fingerprint: str) -> np.ndarray:
     return np.flatnonzero(percentile >= 0.6)
 
 
+class _LoggedDenseIMAT(IMAT):
+    """Delegate formulation, MILP creation, solving and reaction selection to TROPPO.
+
+    Original matrix generation and reaction extraction are unchanged. Optional
+    native adapters optimize the original matrix; CPLEX uses COBAMP directly.
+    """
+    def __init__(self, S, lb, ub, properties, solver, log):
+        super().__init__(S, lb, ub, properties)
+        self._selected_solver = canonical_solver(solver)
+        self._imat_log = log
+
+    def generate_imat_problem(self, S, lb, ub, high_idx, low_idx, epsilon):
+        self._imat_log("Building original TROPPO dense MILP...")
+        optimizer, system = super().generate_imat_problem(S, lb, ub, high_idx, low_idx, epsilon)
+        if self._selected_solver in NATIVE_ADAPTERS:
+            from native_milp import NativeOptimizer
+            self._imat_log("Original dense MILP constructed with COBAMP/GLPK; no GLPK optimization will be run.")
+            return NativeOptimizer(system, self._selected_solver, self._imat_log), system
+        if self._selected_solver in {"GUROBI", "CPLEX"} and os.environ.get("IMAT_SOLVER_THREADS"):
+            system.set_number_of_threads(int(os.environ["IMAT_SOLVER_THREADS"]))
+        try:
+            system.model.configuration.verbosity = 3
+        except Exception as exc:
+            self._imat_log(f"Solver verbosity unavailable: {exc}")
+        self._imat_log(f"{self._selected_solver} optimization started (original TROPPO dense)")
+        return optimizer, system
+
+
+def _solve_original_imat(S, lb, ub, values, cutoffs, solver, log=print):
+    solver = selected_solver(solver)
+    # Exact properties, IMAT.run() and result extraction from the uploaded original.
+    properties = IMATProperties(exp_vector=values, exp_thresholds=cutoffs,
+                                tolerance=1e-8, epsilon=1)
+    algorithm = _LoggedDenseIMAT(S, lb, ub, properties, solver, log)
+    started = time.monotonic()
+    kept = np.asarray(algorithm.run(), dtype=int)
+    status = algorithm.sol.status()
+    log(f"{solver} dense iMAT returned after {time.monotonic()-started:.1f} s: {status}")
+    if status != "optimal":
+        raise RuntimeError(f"TROPPO iMAT status={status}")
+    objective = float(algorithm.sol.objective_value())
+    return kept, status, objective
+
+
 def solve_imat_matrix(scores: pd.DataFrame, groups: pd.DataFrame, model, cutoffs: tuple[float, float],
                       checkpoint_dir: Path, reuse_from=None, solver: str | None = None,
-                      log=print) -> tuple[pd.DataFrame, pd.DataFrame]:
+                      log=print, stoichiometry=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Solve (or reuse) one TROPPO iMAT vector per sample.
 
-    reuse_from is None or a list of directories searched in order after checkpoint_dir. log receives one protocol line per sample:
+    reuse_from is None, one directory, or a list of directories searched in order
+    after checkpoint_dir. log receives one protocol line per sample:
     "<sample>: TROPPO iMAT n/N (source)" (parsed by the parent process).
     """
     solver = selected_solver(solver)
-    reuse_dirs = [Path(directory) for directory in reuse_from or ()]
+    if reuse_from is None:
+        reuse_dirs = []
+    elif isinstance(reuse_from, (str, Path)):
+        reuse_dirs = [Path(reuse_from)]
+    else:
+        reuse_dirs = [Path(directory) for directory in reuse_from]
     reaction_ids = [reaction.id for reaction in model.reactions]
     scores = scores.reindex(reaction_ids)
-    stoichiometry = None
     lower = np.array([reaction.lower_bound for reaction in model.reactions])
     upper = np.array([reaction.upper_bound for reaction in model.reactions])
     matrix = pd.DataFrame(0, index=reaction_ids, columns=groups.sample_id.astype(str), dtype=np.int8)
     diagnostics = []
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
     low_cutoff, high_cutoff = cutoffs
+    from model_source import checkpoint_tag
+    model_tag = checkpoint_tag()  # model identity; formulation suffix isolates legacy/sparse checkpoints
     for number, sample in enumerate(matrix.columns, 1):
         values = scores[sample].to_numpy(dtype=float)
-        fingerprint = score_fingerprint(values, cutoffs)
+        base_fingerprint = score_fingerprint(values, cutoffs) + model_tag
+        fingerprint = base_fingerprint + "|" + IMAT_FORMULATION
         checkpoint = checkpoint_dir / f"{sample}.json"
         found = find_checkpoint([checkpoint_dir, *reuse_dirs], sample, fingerprint, len(reaction_ids), solver)
         if found is not None:
@@ -235,21 +305,20 @@ def solve_imat_matrix(scores: pd.DataFrame, groups: pd.DataFrame, model, cutoffs
                 write_checkpoint(checkpoint, dict(saved, solver=solver))
         else:
             if solver == "MOCK":
-                kept = mock_imat_kept(values, fingerprint)
+                kept = mock_imat_kept(values, base_fingerprint)
                 status = "optimal"
                 objective = float(len(kept))
             else:
                 if stoichiometry is None:
-                    stoichiometry = create_stoichiometric_matrix(model, array_type="dense", dtype=np.float64)
-                properties = IMATProperties(exp_vector=values, exp_thresholds=(low_cutoff, high_cutoff), tolerance=1e-8, epsilon=1)
-                algorithm = IMAT(stoichiometry, lower, upper, properties)
-                kept = np.asarray(algorithm.run(), dtype=int)
-                status = algorithm.sol.status()
-                if status != "optimal":
-                    raise RuntimeError(f"{sample}: TROPPO iMAT status={status}")
-                objective = float(algorithm.sol.objective_value())
+                    stoichiometry = create_stoichiometric_matrix(
+                        model, array_type="dense", dtype=np.float64)
+                try:
+                    kept, status, objective = _solve_original_imat(
+                        stoichiometry, lower, upper, values, (low_cutoff, high_cutoff), solver, log=log)
+                except RuntimeError as exc:
+                    raise RuntimeError(f"{sample}: {exc}") from exc
             payload = {"sample_id": sample, "fingerprint": fingerprint, "reaction_count": len(reaction_ids),
-                       "solver": solver,
+                       "solver": solver, "imat_formulation": IMAT_FORMULATION,
                        "kept_indices": kept.tolist(), "objective": objective, "troppo_status": status}
             write_checkpoint(checkpoint, payload)
             source = "solved"

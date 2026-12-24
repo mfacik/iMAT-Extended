@@ -2,19 +2,32 @@
 from __future__ import annotations
 
 import gc
+import json
 from pathlib import Path
 
 import pandas as pd
 
 from expression_only_workflow import (check_reaction_filter, headline_counts, headline_lines, info_counts,
-                                      internal_groups, make_run_folders, read_metadata, reporter_input_count,
-                                      resolve_workers, score_with_progress, solve_two_parts, step2_record,
-                                      write_statistics, write_vectors)
-from expression_step import next_run_dir
-from imat_core import InputError, RunContext, ensure_context, tracked, write_run_info
+                                      internal_groups, model_reaction_count, next_run_dir as _next_run_dir,
+                                      read_metadata,
+                                      reporter_input_count, resolve_workers, solve_two_parts, step2_record,
+                                      write_statistics)
+from expression_step import RESULTS
+from imat_core import Cancelled, InputError, RunContext, heartbeat, ensure_context, write_run_info
 from plots import draw_zeroed_figures
-from common import normalise_gene_id
-from pipeline_common import load_model, validate_zeroing, zero_case_targets
+from pipeline_common import IMAT_FORMULATION, load_model, normalise_gene_id, score_reactions, validate_zeroing, zero_case_targets
+
+
+def next_run_dir(results_root: Path | None = None) -> Path:
+    return _next_run_dir(results_root if results_root is not None else RESULTS, "target_zeroed")
+
+
+def _baseline_model(baseline_dir: Path) -> dict | None:
+    """The 'model' record of the expression-only run (None for runs made before models were selectable)."""
+    try:
+        return json.loads((baseline_dir / "run_info.json").read_text(encoding="utf-8")).get("model")
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def check_targets(path: Path, expression: pd.DataFrame,
@@ -86,9 +99,24 @@ def run_target_zeroing(step2: dict[str, object], metadata_path: Path, baseline: 
     qc = validate_zeroing(mapped, zeroed, groups, targets)
     ctx.report("zeroing", 1, 1)
     baseline_dir = Path(baseline["output"])
+    # Old and sparse runs used an indistinguishable checkpoint format. Do not mix
+    # their control reaction vectors into a newly validated dense experiment.
+    try:
+        baseline_formulation = json.loads((baseline_dir / "run_info.json").read_text(encoding="utf-8")).get("imat_formulation")
+    except (OSError, ValueError, AttributeError):
+        baseline_formulation = None
+    if baseline_formulation != IMAT_FORMULATION:
+        raise InputError("Baseline formulation is unknown or not original TROPPO dense. "
+                         "Run a new expression-only analysis using the dense rollback first.")
+    from model_source import describe, same_model
+    baseline_model = _baseline_model(baseline_dir)
+    if not same_model(baseline_model):
+        used = (baseline_model or {}).get("name") or "Human-GEM 1.12.0"
+        raise InputError(f"The expression-only run used the model {used}, but {describe()['name']} is selected now. "
+                         "Select the same model, or run the expression-only analysis again with this model.")
     baseline_matrix = pd.read_csv(baseline_dir / "reaction_activity_matrix.tsv", sep="\t", index_col=0)
-    baseline_summary = pd.read_csv(baseline_dir / "sample_summary.tsv", sep="\t", dtype={"sample_id": str})
-    if baseline_matrix.columns.tolist() != groups.sample_id.tolist() or baseline_matrix.shape[0] != 13070:
+    baseline_summary = pd.read_csv(baseline_dir / "sample_summary.tsv", sep="\t")
+    if baseline_matrix.columns.tolist() != groups.sample_id.tolist() or baseline_matrix.shape[0] != model_reaction_count():
         raise RuntimeError("Expression-only matrix does not match the current samples.")
     if not baseline_summary.troppo_status.eq("optimal").all():
         raise RuntimeError("Expression-only sample solutions are incomplete.")
@@ -96,15 +124,24 @@ def run_target_zeroing(step2: dict[str, object], metadata_path: Path, baseline: 
         raise RuntimeError("Expression-only solver does not match the selected solver.")
 
     ctx.check_cancel()
-    output = next_run_dir(ctx.results_root, "target_zeroed")
+    output = next_run_dir(ctx.results_root)
     write_run_info(output, kind="target_zeroed", status="running", solver=str(baseline["solver"]),
+                   imat_formulation=IMAT_FORMULATION,
                    case_label=case_label, control_label=str(baseline["control_label"]),
                    reaction_filter=reaction_filter,
                    metadata_path=str(Path(metadata_path).resolve()), step2=step2_record(step2),
-                   targets_path=str(Path(target_path).resolve()), baseline=str(baseline_dir))
-    return output, tracked(output, lambda: _target_zeroing(
-        output, step2, baseline, baseline_dir, baseline_matrix, baseline_summary, source_groups, groups, case_label,
-        targets, audit, qc, zeroed, ctx, reaction_filter, workers))
+                   targets_path=str(Path(target_path).resolve()), baseline=str(baseline_dir), model=describe())
+    try:
+        with heartbeat(output):
+            metrics = _target_zeroing(output, step2, baseline, baseline_dir, baseline_matrix, baseline_summary,
+                                      source_groups, groups, case_label, targets, audit, qc, zeroed, ctx,
+                                      reaction_filter, workers)
+    except BaseException as exc:
+        write_run_info(output, status="cancelled" if isinstance(exc, (Cancelled, KeyboardInterrupt)) else "failed",
+                       error=str(exc))
+        raise
+    write_run_info(output, status="complete")
+    return output, metrics
 
 
 def _target_zeroing(output: Path, step2: dict[str, object], baseline: dict[str, object], baseline_dir: Path,
@@ -115,7 +152,8 @@ def _target_zeroing(output: Path, step2: dict[str, object], baseline: dict[str, 
                     workers: int | None = None) -> dict[str, object]:
     control_label = str(baseline["control_label"])
     solver = str(baseline["solver"])
-    make_run_folders(output)
+    for directory in ("vectors", "statistics", "reporter", "figures"):
+        (output / directory).mkdir()
     source_groups.to_csv(output / "sample_groups.tsv", sep="\t", index=False)
     targets.to_csv(output / "targets_used.tsv", sep="\t", index=False)
     audit.to_csv(output / "zeroing_audit.tsv", sep="\t", index=False)
@@ -123,16 +161,23 @@ def _target_zeroing(output: Path, step2: dict[str, object], baseline: dict[str, 
     zeroed.to_csv(output / "human_gem_expression_after_zeroing.tsv", sep="\t", index_label="gene_id")
     pd.read_csv(step2["cutoff_file"], sep="\t").to_csv(output / "expression_cutoffs.tsv", sep="\t", index=False)
     ctx.log(f"Set {len(targets)} listed {case_label} sample-gene values to 0; {control_label} expression is unchanged.")
-    ctx.log("Zeroing quality control: passed.")  # validate_zeroing raises when it fails
+    ctx.log(f"Zeroing quality control: {'passed' if bool(qc.at[0, 'passed']) else 'failed'}.")
 
-    ctx.log(f"Loading verified Human-GEM model with {solver}...")
+    from model_source import loading_message
+    ctx.log(loading_message(solver))
     model = load_model(solver)
     ctx.check_cancel()
     ctx.log("Scoring the zeroed expression with COBAMP...")
     case_samples = groups.loc[groups.group.eq("case"), "sample_id"].astype(str).tolist()
     case_groups = groups.loc[groups.group.eq("case")].reset_index(drop=True)
     case_groups.to_csv(output / "worker_sample_groups.tsv", sep="\t", index=False)
-    scores = score_with_progress(zeroed[case_samples], model, ctx)
+    ctx.report("score", 0, len(case_samples))
+
+    def scored(done: int, total: int) -> None:
+        ctx.report("score", done, total)
+        ctx.check_cancel()
+
+    scores = score_reactions(zeroed[case_samples], model, scored)
     scores.to_csv(output / "reaction_scores.tsv", sep="\t", index_label="reaction_id")
     del model, scores
     gc.collect()
@@ -158,7 +203,9 @@ def _target_zeroing(output: Path, step2: dict[str, object], baseline: dict[str, 
     matrix.to_csv(output / "reaction_activity_matrix.tsv", sep="\t")
     summary["group"] = summary.sample_id.map(source_groups.set_index("sample_id").group)
     summary.to_csv(output / "sample_summary.tsv", sep="\t", index=False)
-    write_vectors(output, matrix)
+    for sample in matrix.columns:
+        matrix[[sample]].rename(columns={sample: "active"}).to_csv(
+            output / "vectors" / f"{sample}.tsv.gz", sep="\t", index_label="reaction_id", compression="gzip")
 
     changes = pd.DataFrame({
         "sample_id": matrix.columns,
@@ -217,4 +264,4 @@ def _target_zeroing(output: Path, step2: dict[str, object], baseline: dict[str, 
     for line in summary_text.rstrip("\n").splitlines():
         ctx.log(line)
     ctx.log(f"Result location: {output}")
-    return dict(metrics, **info_counts(metrics), workers=workers)
+    return dict(metrics, **info_counts(metrics), workers=case_summary.attrs["peak_workers"], worker_limit=workers)

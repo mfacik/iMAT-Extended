@@ -3,6 +3,7 @@
     python imat_gui.py                 # free port on 127.0.0.1, opens the browser
     python imat_gui.py --port 8080 --no-browser
 
+Set IMAT_GUI_FAKE=1 to use the simulated backend (GUI development, no solver).
 """
 from __future__ import annotations
 
@@ -10,7 +11,6 @@ import argparse
 import os
 import socket
 import sys
-import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -38,23 +38,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    venv_python = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    frozen = os.environ.get("IMAT_FROZEN") == "1"  # AppImage: bundled Python, never a .venv
+    if not frozen and venv_python.is_file() and Path(sys.prefix).resolve() != (ROOT / ".venv").resolve():
+        # Same private environment as the terminal tool (bootstrap.py creates it on first launch).
+        os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
     try:
         import nicegui  # noqa: F401
     except ImportError:
         raise SystemExit("NiceGUI is not installed in this environment. Run the terminal tool once "
-                         "(patient_specific_imat_run.py) or install requirements.txt into .venv.") from None
+                         "(patient_specific_imat_run.py) or install requirements.txt into .venv.")
     sys.path.insert(0, str(ROOT))
     # NiceGUI keeps optional storage files here instead of creating .nicegui/ in the working directory.
-    from common import RESULTS
+    from app_paths import RESULTS
     os.environ.setdefault("NICEGUI_STORAGE_PATH", str(RESULTS / "uploads" / ".nicegui"))
     from nicegui import ui
     import gui.app  # noqa: F401  (registers the pages)
+    from gui.backend import FAKE_REASON
+
+    import threading
     from gui import illustration
     # The illustrative (simulated) pathway image is generated once, in the background, if missing.
     threading.Thread(target=illustration.ensure, daemon=True).start()
 
     port = args.port or free_port()
-    print(f"Human-GEM iMAT GUI: http://127.0.0.1:{port}", flush=True)
+    print(f"Human-GEM iMAT GUI: http://127.0.0.1:{port}" + (f"  [simulated backend: {FAKE_REASON}]" if FAKE_REASON else ""),
+          flush=True)
     ui.run(host="127.0.0.1", port=port, title="Human-GEM iMAT", show=not args.no_browser, reload=False,
            favicon=ROOT / "gui" / "favicon.svg", show_welcome_message=False)
 

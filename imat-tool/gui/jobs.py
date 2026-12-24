@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from gui.backend import RESULTS_ROOT, UPLOADS_ROOT, core
+from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS
 
 STAGES_BASELINE = ("prepare", "score", "imat", "statistics", "plots")
 STAGES_TARGET = ("zeroing", "score", "imat", "statistics")
@@ -44,9 +45,14 @@ class Session:
     using_demo: bool = False
     control_label: str | None = None
     gurobi: dict | None = None
-    solver_choice: str | None = None        # "GUROBI" | "GUROBI_LIC" | "GLPK" | "MOCK"
+    solver_choice: str | None = None
+    optional_solver_status: dict = field(default_factory=dict)
+    optional_installing: bool = False
     license_path: str = ""
     license_status: dict | None = None
+    model_choice: str = "default"           # "default" (bundled Human-GEM 1.12.0) | "custom"
+    model_path: str = ""
+    model_status: dict | None = None        # model_source.inspect_model(...) of model_path
     reaction_filter: str = "raw"            # "raw" (recommended) | "bh"
     workers: int | None = None              # None = automatic
     step2: dict | None = None
@@ -78,7 +84,7 @@ class Session:
 
     @property
     def solver(self) -> str | None:
-        return "GUROBI" if self.solver_choice == "GUROBI_LIC" else self.solver_choice
+        return "GUROBI" if self.solver_choice == "GUROBI_LIC" else (self.solver_choice if self.solver_choice in (*REAL_SOLVERS, "MOCK") else None)
 
     def data_ready(self) -> bool:
         return bool(self.expression_info and self.metadata_info and not self.metadata_info.get("problems"))
@@ -86,11 +92,24 @@ class Session:
     def groups_ready(self) -> bool:
         return self.data_ready() and self.control_label is not None and self.case_label is not None
 
+    def model_ready(self) -> bool:
+        if self.model_choice != "custom":
+            return True
+        return bool(self.model_status and self.model_status.get("ok"))
+
+    def selected_model(self) -> str | None:
+        """Path of the custom model to use, or None for the bundled default."""
+        return self.model_status["path"] if self.model_choice == "custom" and self.model_ready() else None
+
     def solver_ready(self) -> bool:
+        if not self.model_ready() or self.optional_installing:
+            return False
         if self.solver_choice == "GUROBI_LIC":
             return bool(self.license_status and self.license_status.get("license_works"))
         if self.solver_choice == "GUROBI":
             return bool(self.gurobi and self.gurobi.get("license_works"))
+        if self.solver_choice in OPTIONAL_SOLVERS:
+            return bool(self.optional_solver_status.get(self.solver_choice, {}).get("ready"))
         return self.solver_choice in {"GLPK", "MOCK"}
 
     def reset_downstream(self, from_step: int) -> None:
@@ -126,7 +145,8 @@ class Job:
     lines: deque = field(default_factory=lambda: deque(maxlen=4000))
     seq: int = 0
     log_file: Path | None = None
-    workers: int | None = None              # resolved count, parsed from the core's log
+    workers: int | None = None              # peak count, parsed from the core's log
+    resources: str = ""                     # latest adaptive scheduler telemetry
 
     @property
     def running(self) -> bool:
@@ -165,7 +185,17 @@ _SECRET = re.compile(r"(Set parameter (?:WLSAccessID|WLSSecret|LicenseID|WLSToke
 _NOISE = re.compile(r"UserWarning:\s*$|wrappers\.external_wrappers module will be deprecated|"
                     r"Available ModelObjectReader classes|reader can also be created using the get_model_reader|"
                     r"^\s*(?:\[part \d+\]\s*)?\s*warnings\.warn\($")
+
+
 _WORKERS = re.compile(r"Starting (\d+) concurrent worker")
+
+
+def redact(line: str) -> str:
+    return _SECRET.sub(lambda m: (m.group(1) or m.group(2)) + " [hidden]", line)
+
+
+def is_noise(line: str) -> bool:
+    return bool(_NOISE.search(line))
 
 
 class JobManager:
@@ -193,18 +223,20 @@ class JobManager:
             text = str(line).rstrip("\n")
             with self.lock:
                 for part in text.splitlines() or [""]:
-                    part = _SECRET.sub(lambda m: (m.group(1) or m.group(2)) + " [hidden]", part)
+                    part = redact(part)
                     stamp = time.strftime("%H:%M:%S")
                     try:
                         with job.log_file.open("a", encoding="utf-8") as stream:
                             stream.write(f"{stamp} {part}\n")
                     except OSError:
                         pass
-                    if _NOISE.search(part):
+                    if is_noise(part):
                         continue
                     found = _WORKERS.search(part)
                     if found:
-                        job.workers = int(found.group(1))
+                        job.workers = max(job.workers or 0, int(found.group(1)))
+                    if part.startswith("Resources:"):
+                        job.resources = part.removeprefix("Resources:").strip()
                     job.seq += 1
                     job.lines.append((job.seq, stamp, part))
 
@@ -220,10 +252,9 @@ class JobManager:
 
         def runner() -> None:
             try:
-                job.result = work(ctx)
-                if on_done is not None:  # before "done", so JOBS.busy stays True until the session has the results
-                    on_done(job)
+                result = work(ctx)
                 with self.lock:
+                    job.result = result
                     job.status = "done"
                     job.stage_done.update(job.stages)
             except core.Cancelled:
@@ -242,16 +273,16 @@ class JobManager:
             finally:
                 with self.lock:
                     job.finished = time.time()
+                if on_done is not None:
+                    try:
+                        on_done(job)
+                    except Exception:  # noqa: BLE001
+                        log(traceback.format_exc())
                 SESSION.touch()
 
-        log(f"Started: {description}")  # before the thread, so it is always the first log line
         threading.Thread(target=runner, name=f"imat-job-{job.id}", daemon=True).start()
+        log(f"Started: {description}")
         return job
-
-    def of(self, kind: str) -> Job | None:
-        """The current job if it is of this kind ("baseline" | "target")."""
-        job = self.current
-        return job if job is not None and job.kind == kind else None
 
     def cancel(self) -> None:
         with self.lock:

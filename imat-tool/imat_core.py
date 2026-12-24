@@ -6,7 +6,6 @@ Only the standard library is imported at module import time. The analysis module
 from __future__ import annotations
 
 import csv
-from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -18,8 +17,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 
-from common import RESULTS, control_candidates, run_number  # RESULTS: <tool folder>/results or IMAT_HOME
-SOLVERS = ("GUROBI", "GLPK", "MOCK")
+ROOT = Path(__file__).resolve().parent
+from app_paths import RESULTS  # <tool folder>/results, or IMAT_HOME (AppImage)
+from solver_support import REAL_SOLVERS, OPTIONAL_SOLVERS, solver_status
+SOLVERS = (*REAL_SOLVERS, "MOCK")
 RUN_KINDS = ("expression_only", "target_zeroed")
 RUN_INFO = "run_info.json"
 
@@ -62,10 +63,21 @@ def mock_allowed() -> bool:
 def check_solver(solver: str) -> str:
     value = str(solver).strip().upper()
     if value not in SOLVERS:
-        raise InputError("Solver must be GUROBI or GLPK.")
+        raise InputError("Choose one of: " + ", ".join(REAL_SOLVERS) + ".")
     if value == "MOCK" and not mock_allowed():
         raise InputError("The MOCK solver is only available when IMAT_ALLOW_MOCK=1.")
     return value
+
+
+def require_optional_solver(solver: str, ctx: RunContext) -> None:
+    if solver in OPTIONAL_SOLVERS:
+        ctx.check_cancel()
+        ctx.log(f"Checking {solver} compatibility before analysis...")
+        status = solver_status(solver)
+        if not status.get("ready"):
+            raise InputError(f"{status['title']}: {status['message']}")
+        ctx.log(f"{solver}: small iMAT compatibility test passed.")
+        ctx.check_cancel()
 
 
 # --------------------------------------------------------------------------- inspection
@@ -84,6 +96,7 @@ def inspect_expression(path) -> dict:
 def inspect_metadata(path, samples: list[str] | None = None) -> dict:
     """Read sample metadata and report every problem found (writes nothing)."""
     from expression_only_workflow import load_metadata_table, metadata_problems
+    from control_labels import control_candidates
     groups = load_metadata_table(Path(path))
     labels = [str(label) for label in groups.group.dropna().drop_duplicates().tolist()]
     counts = {label: int(groups.group.eq(label).sum()) for label in labels}
@@ -165,12 +178,17 @@ def run_expression_only(step2: dict, metadata_path, solver: str, control_label: 
                         ctx: RunContext | None = None, reaction_filter: str = "raw",
                         workers: int | None = None) -> dict:
     """reaction_filter: "raw" (default, recommended) or "bh" (optional, not recommended).
-    workers: 1 or 2 iMAT worker processes; None = env IMAT_WORKERS, else 2 if >= ~12 GB RAM free."""
+    workers: maximum iMAT workers; None = IMAT_WORKERS or adaptive CPU/RAM policy."""
     from expression_only_workflow import run_expression_only as run
     ctx = ensure_context(ctx)
     solver = check_solver(solver)
-    with results_lock(ctx.results_root):
-        return run(step2, Path(metadata_path), solver, control_label, ctx, reaction_filter, workers)[1]
+    require_optional_solver(solver, ctx)
+    lock = results_lock(ctx.results_root)
+    try:
+        _, info = run(step2, Path(metadata_path), solver, control_label, ctx, reaction_filter, workers)
+    finally:
+        lock.release()
+    return info
 
 
 def run_target_zeroing(step2: dict, metadata_path, baseline_info: dict, targets_path,
@@ -183,8 +201,13 @@ def run_target_zeroing(step2: dict, metadata_path, baseline_info: dict, targets_
     if "output" not in baseline and "path" in baseline:
         baseline["output"] = baseline["path"]
     baseline["solver"] = check_solver(baseline["solver"])
-    with results_lock(ctx.results_root):
-        output, metrics = run(step2, Path(metadata_path), baseline, Path(targets_path), ctx, reaction_filter, workers)
+    require_optional_solver(baseline["solver"], ctx)
+    lock = results_lock(ctx.results_root)
+    try:
+        output, metrics = run(step2, Path(metadata_path), baseline, Path(targets_path), ctx,
+                              reaction_filter, workers)
+    finally:
+        lock.release()
     return dict(metrics, output=output, summary=output / "summary.txt")
 
 
@@ -200,57 +223,53 @@ def write_run_info(output: Path, **fields) -> None:
     While status is "running" the file also holds pid and host, so a run whose
     process died can later be reported as "interrupted".
     """
-    from run_guard import HOST
     with _run_info_lock:
-        path = Path(output) / RUN_INFO
-        data = {}
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = {}
-        if "created" not in data:
-            data["created"] = datetime.now().isoformat(timespec="seconds")
-        data.update({key: (str(value) if isinstance(value, Path) else value) for key, value in fields.items()})
-        if fields.get("status") == "running":
-            data.update(pid=os.getpid(), host=HOST)
-        data["updated"] = datetime.now().isoformat(timespec="seconds")
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-        temporary.replace(path)
+        _write_run_info(Path(output), fields)
 
 
-@contextmanager
-def heartbeat(output: Path, seconds: float | None = None):
+def _write_run_info(output: Path, fields: dict) -> None:
+    from run_guard import HOST
+    path = output / RUN_INFO
+    data = {}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    if "created" not in data:
+        data["created"] = datetime.now().isoformat(timespec="seconds")
+    data.update({key: (str(value) if isinstance(value, Path) else value) for key, value in fields.items()})
+    if fields.get("status") == "running":
+        data.update(pid=os.getpid(), host=HOST)
+    data["updated"] = datetime.now().isoformat(timespec="seconds")
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    temporary.replace(path)
+
+
+class heartbeat:
     """Refresh run_info.json "updated" every HEARTBEAT_SECONDS while a run is active."""
-    stop = threading.Event()
 
-    def beat() -> None:
-        while not stop.wait(HEARTBEAT_SECONDS if seconds is None else seconds):
+    def __init__(self, output: Path, seconds: float | None = None):
+        self.output = Path(output)
+        self.seconds = HEARTBEAT_SECONDS if seconds is None else seconds
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._beat, daemon=True, name="imat-heartbeat")
+
+    def _beat(self) -> None:
+        while not self._stop.wait(self.seconds):
             try:
-                write_run_info(output)
+                write_run_info(self.output)
             except OSError:
                 pass
-    thread = threading.Thread(target=beat, daemon=True, name="imat-heartbeat")
-    thread.start()
-    try:
-        yield
-    finally:
-        stop.set()
-        thread.join(timeout=5)
 
+    def __enter__(self) -> "heartbeat":
+        self._thread.start()
+        return self
 
-def tracked(output: Path, work: Callable[[], dict]) -> dict:
-    """Run work() with a heartbeat; record status complete, cancelled or failed in run_info.json."""
-    try:
-        with heartbeat(output):
-            result = work()
-    except BaseException as exc:
-        write_run_info(output, status="cancelled" if isinstance(exc, (Cancelled, KeyboardInterrupt)) else "failed",
-                       error=str(exc))
-        raise
-    write_run_info(output, status="complete")
-    return result
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
 
 
 def results_lock(results_root):
@@ -364,6 +383,13 @@ def _run_status(info: dict, has_summary: bool) -> str:
     return status
 
 
+def _run_number(path: Path) -> int:
+    try:
+        return int(path.name.split("_", 1)[1])
+    except (IndexError, ValueError):
+        return -1
+
+
 def _unreadable_run(path: Path, error: Exception) -> dict:
     return {"kind": path.parent.name, "path": path, "created": "", "complete": False, "summary_text": None,
             "analysis": None, "figures": [], "case_label": None, "control_label": None, "solver": None,
@@ -392,7 +418,7 @@ def list_runs(results_root=None) -> list[dict]:
             except Exception as exc:  # noqa: BLE001 - one bad run must not hide the others
                 runs.append(_unreadable_run(path, exc))
     return sorted(runs, key=lambda run: (str(run["created"]), run["kind"] == "target_zeroed",
-                                         run_number(run["path"])), reverse=True)
+                                         _run_number(run["path"])), reverse=True)
 
 
 def load_run(path) -> dict:
@@ -446,17 +472,17 @@ def regenerate_figures(run_path, ctx: RunContext | None = None) -> list[Path]:
     if "case_minus_control_activity" not in fisher.columns and "ad_minus_control_activity" in fisher.columns:
         fisher["case_minus_control_activity"] = fisher["ad_minus_control_activity"]
     reporter = pd.read_csv(path / "reporter" / "reporter_like_all_pathways.tsv", sep="\t")
-    from expression_only_workflow import reporter_input_count
-    input_reactions = reporter_input_count(path)
+    source = pd.read_csv(path / "statistics" / "fisher_for_reporter.tsv", sep="\t", usecols=["p_value"])
+    input_reactions = int(pd.to_numeric(source.p_value, errors="coerce").lt(0.05).sum())
+    groups = internal(pd.read_csv(path / "sample_groups.tsv", sep="\t"))
     report = lambda done, total: ctx.report("plots", done, total)  # noqa: E731
     if entry["kind"] == "expression_only":
-        summary = internal(pd.read_csv(path / "sample_summary.tsv", sep="\t", dtype={"sample_id": str}))
+        summary = internal(pd.read_csv(path / "sample_summary.tsv", sep="\t"))
         plots.draw_expression_figures(path / "figures", summary, fisher, reporter, input_reactions,
                                       case_label, control_label, reaction_filter, report)
         names = plots.EXPRESSION_FIGURES
     else:
-        changes = pd.read_csv(path / "sample_reaction_changes.tsv", sep="\t", dtype={"sample_id": str})
-        groups = internal(pd.read_csv(path / "sample_groups.tsv", sep="\t", dtype={"sample_id": str}))
+        changes = pd.read_csv(path / "sample_reaction_changes.tsv", sep="\t")
         plots.draw_zeroed_figures(path / "figures", changes, groups, fisher, reporter, input_reactions,
                                   case_label, control_label, reaction_filter, report)
         names = plots.ZEROED_FIGURES

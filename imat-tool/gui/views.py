@@ -8,14 +8,14 @@ from typing import Callable
 from nicegui import run, ui
 
 from gui import util
-from gui.jobs import JOBS, STAGE_NAMES, SESSION
+from gui.backend import UPLOADS_ROOT, core
+from gui.jobs import JOBS, STAGE_NAMES, SESSION, Job
 
 P_FORMAT = ("v => (v === null || v === undefined || v === '') ? '—' : (typeof v !== 'number' ? v : "
             "(v !== 0 && Math.abs(v) < 1e-3 ? v.toExponential(2) : v.toFixed(4)))")
 F_FORMAT = ("v => (v === null || v === undefined || v === '') ? '—' : (typeof v !== 'number' ? v : "
             "(!isFinite(v) ? (v > 0 ? '∞' : '−∞') : v.toFixed(3)))")
 I_FORMAT = "v => (v === null || v === undefined || v === '') ? '—' : (typeof v !== 'number' ? v : v.toLocaleString('en-US'))"
-FORMATS = {"p": P_FORMAT, "float": F_FORMAT, "int": I_FORMAT}
 
 
 # --------------------------------------------------------------------------- small pieces
@@ -32,30 +32,6 @@ def note(kind: str, body: str, *, title: str | None = None, icon: str | None = N
 
 def tag(text: str, kind: str = "") -> ui.html:
     return ui.html(f'<span class="tag {("tag-" + kind) if kind else ""}">{html.escape(text)}</span>', sanitize=False)
-
-
-def busy(text: str) -> ui.row:
-    """Spinner with a small label, for work in progress."""
-    with ui.row().classes("items-center gap-2") as row:
-        ui.spinner(size="sm")
-        ui.label(text).classes("t-small")
-    return row
-
-
-def problem_list(problems: list[str], title: str) -> None:
-    items = "".join(f"<li>{html.escape(str(p))}</li>" for p in problems)
-    note("error", f'<ul style="margin:4px 0 0; padding-left:18px">{items}</ul>', title=title)
-
-
-def kv(rows) -> ui.element:
-    """Definition list of (key, value, monospace) rows."""
-    with ui.element("dl").classes("kv") as element:
-        for key, value, mono in rows:
-            with ui.element("dt"):
-                ui.label(key)
-            with ui.element("dd"):
-                ui.label(value).classes("t-path" if mono else "")
-    return element
 
 
 def example_table(headers: tuple[str, ...], rows: tuple[tuple[str, ...], ...]) -> None:
@@ -82,7 +58,7 @@ TARGETS_EXAMPLE = (
 )
 
 
-def format_examples() -> None:
+def format_examples(include_targets: bool = True) -> None:
     with ui.column().classes("gap-2 w-full"):
         ui.label("Expression matrix (expression.tsv or .tsv.gz)").classes("t-h3")
         example_table(*EXPRESSION_EXAMPLE)
@@ -94,17 +70,22 @@ def format_examples() -> None:
         ui.label("Exactly two columns, sample_id and group. Each sample_id must be unique and match an expression "
                  "column exactly (letters, digits, _, - or .). Use one control group and one case group; the case "
                  "label can be any disease name, \"ad\" is only the demo's example.").classes("t-small")
-        ui.label("Optional target list (low_targets.tsv)").classes("t-h3 q-mt-md")
-        example_table(*TARGETS_EXAMPLE)
-        ui.label("Each row names one case sample expression value to set to 0. The reason column is optional. "
-                 "Control samples cannot be targets.").classes("t-small")
+        if include_targets:
+            ui.label("Optional target list (low_targets.tsv)").classes("t-h3 q-mt-md")
+            example_table(*TARGETS_EXAMPLE)
+            ui.label("Each row names one case sample expression value to set to 0. The reason column is optional. "
+                     "Control samples cannot be targets.").classes("t-small")
 
 
 def column(name: str, label: str, kind: str = "text", align: str | None = None) -> dict:
     col = {"name": name, "field": name, "label": label, "sortable": True,
            "align": align or ("left" if kind == "text" else "right")}
-    if kind in FORMATS:
-        col[":format"] = FORMATS[kind]
+    if kind == "p":
+        col[":format"] = P_FORMAT
+    elif kind == "float":
+        col[":format"] = F_FORMAT
+    elif kind == "int":
+        col[":format"] = I_FORMAT
     return col
 
 
@@ -132,10 +113,10 @@ async def _download(path: Path) -> None:
     try:
         archive = await run.io_bound(util.zip_folder, path, SESSION.upload_folder() / "exports")
     except OSError as exc:
+        notification.dismiss()
         ui.notify(f"Could not create the zip file: {exc}", type="negative")
         return
-    finally:
-        notification.dismiss()
+    notification.dismiss()
     ui.download.file(archive)
 
 
@@ -147,15 +128,15 @@ def _open(path: Path) -> None:
         ui.notify(f"Could not open the folder: {exc}. Its location is shown above.", type="warning")
 
 
+def results_actions(path: Path) -> None:
+    with ui.row().classes("gap-2 flex-wrap"):
+        ui.button("Open results folder", icon="folder_open", on_click=lambda: _open(path)).props("outline")
+        ui.button("Download zip", icon="download", on_click=lambda: _download(path)).props("outline")
+
+
 def sample_counts(run_info: dict) -> tuple[int | None, int | None]:
     analysis = run_info.get("analysis") or {}
     return analysis.get("control_samples"), analysis.get("case_samples")
-
-
-def run_status(run_info: dict, live: bool) -> str:
-    """complete | running | interrupted | ...; "running" only for the run of the active job (live)."""
-    status = run_info.get("status") or ("complete" if run_info.get("complete") else "incomplete")
-    return "interrupted" if status == "running" and not live else status
 
 
 def reaction_filter(run_info: dict) -> str:
@@ -164,7 +145,7 @@ def reaction_filter(run_info: dict) -> str:
     return "bh" if str(value).strip().lower() == "bh" else "raw"
 
 
-def results_view(run_info: dict, *, example: bool = False) -> None:
+def results_view(run_info: dict, *, show_header: bool = True, example: bool = False) -> None:
     """Everything about one finished (or partial) run: key numbers, plots, tables, files."""
     path = Path(run_info["path"])
     control, case = _labels(run_info)
@@ -172,23 +153,24 @@ def results_view(run_info: dict, *, example: bool = False) -> None:
     tables = run_info.get("tables") or {}
     target = run_info.get("kind") == "target_zeroed"
     n_control, n_case = sample_counts(run_info)
-    bh = reaction_filter(run_info) == "bh"
 
     with ui.column().classes("gap-5 w-full"):
-        with ui.row().classes("items-start justify-between w-full gap-3 flex-wrap"):
-            with ui.column().classes("gap-1 min-w-0"):
-                title = "Target-zeroed results" if target else "Expression-only results"
-                ui.label(f"{title}, {path.name}").classes("t-h2")
-                with ui.row().classes("gap-2 items-center flex-wrap"):
-                    if run_info.get("solver"):
-                        tag(f"Solver {run_info['solver']}")
-                    status = run_status(run_info, JOBS.busy)
-                    tag(status.capitalize(), "ok" if status == "complete" else "warn")
-                    tag(f"Altered reactions: {'BH' if bh else 'raw'} p < 0.05", "warn" if bh else "")
-                    ui.label(util.fmt_created(run_info.get("created"))).classes("t-small")
-            with ui.row().classes("gap-2 flex-wrap"):
-                ui.button("Open results folder", icon="folder_open", on_click=lambda: _open(path)).props("outline")
-                ui.button("Download zip", icon="download", on_click=lambda: _download(path)).props("outline")
+        if show_header:
+            with ui.row().classes("items-start justify-between w-full gap-3 flex-wrap"):
+                with ui.column().classes("gap-1 min-w-0"):
+                    title = "Target-zeroed results" if target else "Expression-only results"
+                    ui.label(f"{title}, {path.name}").classes("t-h2")
+                    with ui.row().classes("gap-2 items-center flex-wrap"):
+                        if run_info.get("solver"):
+                            tag(f"Solver {run_info['solver']}")
+                        status = run_info.get("status") or ("complete" if run_info.get("complete") else "incomplete")
+                        if status == "running" and not JOBS.busy:
+                            status = "interrupted"
+                        tag(status.capitalize(), "ok" if status == "complete" else "warn")
+                        tag("Altered reactions: BH p < 0.05" if reaction_filter(run_info) == "bh"
+                            else "Altered reactions: raw p < 0.05", "warn" if reaction_filter(run_info) == "bh" else "")
+                        ui.label(util.fmt_created(run_info.get("created"))).classes("t-small")
+                results_actions(path)
         with ui.element("dl").classes("kv"):
             with ui.element("dt"):
                 ui.label("Groups")
@@ -218,6 +200,7 @@ def results_view(run_info: dict, *, example: bool = False) -> None:
                 total = (n_control or 0) + (n_case or 0)
                 cells += [(util.fmt_int(total or analysis.get("samples")), f"Samples ({n_control} {control}, {n_case} {case})", False),
                           (util.fmt_int(analysis.get("reactions")), "Reactions in Human-GEM", False)]
+            bh = reaction_filter(run_info) == "bh"
             cells.append((util.fmt_int(analysis.get("fisher_raw_p_lt_0_05")), "Reactions with Fisher raw p < 0.05", not bh))
             if bh:
                 cells.append((util.fmt_int(analysis.get("fisher_bh_p_lt_0_05")), "Reactions with BH-adjusted p < 0.05", True))
@@ -226,14 +209,8 @@ def results_view(run_info: dict, *, example: bool = False) -> None:
             if bh and analysis.get("reporter_bh_p_lt_0_05") is not None:
                 cells.append((util.fmt_int(analysis.get("reporter_bh_p_lt_0_05")), "Pathways with reporter-like BH p < 0.05", False))
             readout(cells)
-            undefined = analysis.get("reporter_corrected_p_undefined") or 0
-            if undefined:
-                note("warn", f"{util.fmt_int(undefined)} pathways have no defined reporter-like corrected p-value: "
-                     "every altered reaction had the same Fisher p-value, so permutation cannot change any "
-                     "pathway score. This is a sample-size limit, not evidence that pathways are unchanged. "
-                     "Add samples to each group for a pathway-level test.", title="Pathway test not possible")
             # Example runs explain this once, above the illustrative panel (gui.app.run_page).
-            elif (analysis.get("reporter_corrected_p_lt_0_05") == 0 and not example
+            if (analysis.get("reporter_corrected_p_lt_0_05") == 0 and not example
                     and not (bh and analysis.get("fisher_bh_p_lt_0_05") == 0)):
                 sizes = (f"With only {n_control} vs {n_case} samples, no" if n_control and n_case else "No")
                 note("info", f"{sizes} pathway reached reporter-like corrected p &lt; 0.05. Larger cohorts are "
@@ -311,23 +288,31 @@ def _zoom(figure: Path) -> None:
 
 def _tables(tables: dict, control: str, case: str, target: bool) -> None:
     available = {name: Path(p) for name, p in tables.items() if Path(p).is_file()}
-    # Only offered tabs decide whether the section shows (a non-target run never offers "changes").
-    specs = [spec for spec in (
-        ("sample_reaction_changes", "Per-sample changes", "compare_arrows", lambda p: changes_table(p, control)),
-        ("fisher", "Reactions (Fisher)", "science", lambda p: _fisher_table(p, control, case)),
-        ("reporter", "Pathways (reporter-like)", "hub", _reporter_table),
-        ("sample_summary", "Samples", "view_list", _samples_table))
-        if spec[0] in available and (target or spec[0] != "sample_reaction_changes")]
-    if not specs:
+    if not any(k in available for k in ("fisher", "reporter", "sample_reaction_changes", "sample_summary")):
         return
     ui.label("Tables").classes("t-h3")
     with ui.tabs().classes("w-full").props("align=left dense no-caps inline-label active-color=primary indicator-color=primary") as tabs:
-        tab_items = [(ui.tab(key, label, icon=icon), key, render) for key, label, icon, render in specs]
-    with ui.tab_panels(tabs, value=tab_items[0][0]).classes("w-full").props("animated=false").style("background:transparent"):
-        for tab, key, render in tab_items:
+        tab_items = []
+        if target and "sample_reaction_changes" in available:
+            tab_items.append(("changes", ui.tab("changes", "Per-sample changes", icon="compare_arrows")))
+        if "fisher" in available:
+            tab_items.append(("fisher", ui.tab("fisher", "Reactions (Fisher)", icon="science")))
+        if "reporter" in available:
+            tab_items.append(("reporter", ui.tab("reporter", "Pathways (reporter-like)", icon="hub")))
+        if "sample_summary" in available:
+            tab_items.append(("samples", ui.tab("samples", "Samples", icon="view_list")))
+    with ui.tab_panels(tabs, value=tab_items[0][1]).classes("w-full").props("animated=false").style("background:transparent"):
+        for key, tab in tab_items:
             with ui.tab_panel(tab).classes("p-0 q-pt-sm"):
                 try:
-                    render(available[key])
+                    if key == "changes":
+                        changes_table(available["sample_reaction_changes"], control)
+                    elif key == "fisher":
+                        _fisher_table(available["fisher"], control, case)
+                    elif key == "reporter":
+                        _reporter_table(available["reporter"])
+                    else:
+                        _samples_table(available["sample_summary"])
                 except (OSError, ValueError) as exc:
                     note("error", f"This table could not be read: {html.escape(str(exc))}")
 
@@ -410,8 +395,12 @@ def run_list(runs: list[dict], open_url: Callable[[dict], str]) -> None:
                             tag(str(entry["solver"]))
                         if reaction_filter(entry) == "bh":
                             tag("BH filter", "warn")
-                        status = run_status(entry, live == path)
-                        tag(status.capitalize(), {"running": "run", "complete": "ok"}.get(status, "warn"))
+                        status = entry.get("status") or ("complete" if entry.get("complete") else "incomplete")
+                        running = status == "running" and live == path
+                        if status == "running" and not running:
+                            status = "interrupted"
+                        tag("Running" if running else status.capitalize(),
+                            "run" if running else ("ok" if status == "complete" else "warn"))
                 ui.button("Open", icon="chevron_right", on_click=lambda e=entry: ui.navigate.to(open_url(e))) \
                     .props("flat no-caps").classes("btn-quiet")
 
@@ -421,12 +410,14 @@ def run_list(runs: list[dict], open_url: Callable[[dict], str]) -> None:
 class RunPanel:
     """Live view of the current job of one kind. Built per client; polls server-side state."""
 
-    def __init__(self, kind: str, timer_parent: ui.element) -> None:
+    def __init__(self, kind: str, on_finish: Callable[[Job], None] | None = None,
+                 timer_parent: ui.element | None = None) -> None:
         self.kind = kind
+        self.on_finish = on_finish
         self.seen = (None, 0)
         self.last_status: str | None = None
-        self._cancelling = False
-        job = JOBS.of(kind)
+        job = JOBS.current if JOBS.current and JOBS.current.kind == kind else None
+        self.job_id = job.id if job else None
         with ui.column().classes("gap-4 w-full"):
             with ui.row().classes("items-center justify-between w-full gap-3 flex-wrap"):
                 self.stages = ui.html("", sanitize=False).classes("stages")
@@ -438,20 +429,24 @@ class RunPanel:
                     self.status = ui.label("").classes("t-h3")
                     self.percent = ui.label("").classes("t-small")
                 self.bar = ui.linear_progress(value=0, show_value=False, size="8px").props("rounded color=primary track-color=grey-3")
+            self.resources = ui.label("").classes("t-small").style("font-variant-numeric: tabular-nums")
             self.cancel_row = ui.row().classes("items-center gap-2 w-full flex-wrap")
-            with ui.expansion("Run log", icon="terminal", value=bool(job and job.running)).classes("w-full"):
+            with ui.expansion("Run log", icon="terminal", value=bool(job and job.running)).classes("w-full") as self.log_box:
                 self.log = ui.log(max_lines=2000).classes("console")
         self._render_cancel()
         # The timer lives outside refreshable containers (timer_parent) so a refresh never deletes
         # it mid-tick; tick() cancels it once this panel's elements are gone.
-        with timer_parent:
+        if timer_parent is not None:
+            with timer_parent:
+                self.timer = ui.timer(0.4, self.tick)
+        else:
             self.timer = ui.timer(0.4, self.tick)
         self.tick()
 
     def _render_cancel(self, confirm: bool = False) -> None:
         self.cancel_row.clear()
-        job = JOBS.of(self.kind)
-        if not job or not job.running:
+        job = JOBS.current
+        if not job or job.kind != self.kind or not job.running:
             return
         with self.cancel_row:
             if job.cancel.is_set():
@@ -473,14 +468,14 @@ class RunPanel:
         if self.log.is_deleted:
             self.timer.cancel()
             return
-        job = JOBS.of(self.kind)
-        if job is None:
+        job = JOBS.current
+        if job is None or job.kind != self.kind:
             return
         if self.seen[0] != job.id:
             self.seen = (job.id, 0)
             self.log.clear()
         lines = JOBS.lines_since(self.seen[1])
-        for _seq, stamp, text in lines:
+        for seq, stamp, text in lines:
             self.log.push(f"{stamp}  {text}")
         if lines:
             self.seen = (job.id, lines[-1][0])
@@ -504,11 +499,15 @@ class RunPanel:
         if job.running and job.cancel.is_set():
             status = "Stopping…"
         self.status.text = status
+        self.resources.text = job.resources if job.stage == "imat" else ""
         cancelling = job.running and job.cancel.is_set()
-        if self.last_status != job.status or cancelling != self._cancelling:
+        if self.last_status != job.status or cancelling != getattr(self, "_cancelling", False):
+            changed = self.last_status is not None and self.last_status != job.status
             self._cancelling = cancelling
             self.last_status = job.status
             self._render_cancel()
+            if changed and not job.running and self.on_finish is not None:
+                self.on_finish(job)
 
 
 # --------------------------------------------------------------------------- illustration
@@ -530,15 +529,18 @@ async def illustrative_panel() -> None:
              "hand-made illustration. They are not results of the demo data or of any analysis.")
         holder = ui.column().classes("w-full gap-2")
         with holder:
-            busy("Preparing the illustration…")
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner(size="sm")
+                ui.label("Preparing the illustration…").classes("t-small")
         try:
-            png, problem = await run.io_bound(illustration.ensure), None
+            png = await run.io_bound(illustration.ensure)
         except Exception as exc:  # noqa: BLE001
-            png, problem = None, str(exc)
+            holder.clear()
+            with holder:
+                note("warn", f"The illustration image could not be created: {html.escape(str(exc))}")
+            png = None
         holder.clear()
         with holder:
-            if problem is not None:
-                note("warn", f"The illustration image could not be created: {html.escape(problem)}")
             if png is not None:
                 ui.image(png).classes("figure").style("max-width: 720px").props("fit=contain no-spinner")
                 ui.label("Simulated reporter-like bar chart, same layout as the real plot.").classes("fig-caption")

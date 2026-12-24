@@ -7,19 +7,21 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from nicegui import run, ui
+from nicegui import app, run, ui
 
 from gui import theme, util, views
-from gui.backend import (DEMO_EXPRESSION, DEMO_METADATA, DEMO_TARGETS, EXAMPLES_ROOT, RESULTS_ROOT, core,
-                         install_gurobi, mock_allowed, probe_gurobi)
+from gui.backend import (DEMO_EXPRESSION, DEMO_METADATA, DEMO_TARGETS, EXAMPLES_ROOT, FAKE_REASON, IMPORT_ERROR,
+                         IS_FAKE, RESULTS_ROOT, core, install_gurobi, mock_allowed, probe_gurobi)
 from gui.jobs import JOBS, SESSION, Job, Session
-from gui.views import busy, note, tag
+from gui.views import note, tag
+
+from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS, install_command, install_solver_package, solver_status
+import model_source  # noqa: E402  (repository root is on sys.path via gui.backend)
 
 APP_TITLE = "Human-GEM iMAT"
 EXAMPLE_LABEL = "Example results — synthetic 4 control + 4 AD demo, produced with Gurobi"
 GLPK_WARNING = ("GLPK (free) is supported but very slow on the full Human-GEM model — expect a long run per "
-                "sample (often more than 10 minutes). Gurobi is strongly recommended (free academic licenses "
-                "are available).")
+                "sample (potentially hours). Consider a verified alternative solver for large models.")
 PREFS = {"dark": False}
 STEPS = ((1, "Data"), (2, "Groups"), (3, "Solver"), (4, "Run"), (5, "Results"), (6, "Target list"))
 
@@ -45,6 +47,9 @@ def frame(active: str):
             ui.label("reaction activity from gene expression").classes("brand-sub gt-sm")
         ui.space()
         status = ui.button("", on_click=lambda: _goto_job()).props("flat no-caps dense").classes("btn-quiet")
+        if IS_FAKE:
+            ui.html('<span class="tag tag-warn">Simulated backend</span>', sanitize=False) \
+                .tooltip(f"Fake core in use ({FAKE_REASON}). Results are simulated.")
         dark_button = ui.button(on_click=toggle_dark).props(
             f"flat round dense icon={'light_mode' if PREFS['dark'] else 'dark_mode'}").classes("btn-quiet") \
             .tooltip("Switch light / dark")
@@ -75,6 +80,15 @@ def frame(active: str):
             .classes("nav-foot")
     menu.on_click(drawer.toggle)
     with ui.column().classes("page gap-6"):
+        if IMPORT_ERROR:
+            page_heading("The analysis engine could not be loaded")
+            note("error", "The GUI could not import <code>imat_core</code>, so no analysis can run. Nothing was "
+                 f"simulated. Details: <code>{html.escape(IMPORT_ERROR)}</code><br>Start the tool with "
+                 "<code>python imat_gui.py</code> from the tool folder so its private environment is used, or "
+                 "reinstall the packages from requirements.txt.", title="Engine not available")
+            with ui.element("div").style("display:none"):
+                yield
+            return
         yield
 
 
@@ -102,8 +116,10 @@ class Wizard:
         self.busy_metadata = False
         self.busy_targets = False
         self.checking_gurobi = False
+        self.checking_optional = set()
         self.checking_license = False
         self.installing_gurobi = False
+        self.checking_model = False
         self.path_inputs: dict[str, str] = {}
         self.replacing: set[str] = set()
         self.anchor = ui.element("div").style("display:none")
@@ -134,6 +150,7 @@ class Wizard:
     def go(self, step: int) -> None:
         if self.reachable(step):
             self.s.step = step
+            self.s.furthest = max(self.s.furthest, step)
             self.refresh()
 
     def reachable(self, step: int) -> bool:
@@ -142,7 +159,7 @@ class Wizard:
             return True
         return {1: True, 2: s.data_ready(), 3: s.groups_ready(), 4: s.groups_ready() and s.solver_ready(),
                 5: s.baseline is not None or s.baseline_run is not None, 6: s.baseline_run is not None}[step] or \
-            (step == 4 and JOBS.of("baseline") is not None)
+            (step == 4 and JOBS.current is not None and JOBS.current.kind == "baseline")
 
     def done(self, step: int) -> bool:
         s = self.s
@@ -196,14 +213,20 @@ class Wizard:
                 tag("Read-only")
             ui.label("This analysis continues a finished expression-only run from Results history, so its data, "
                      "groups and solver are fixed. Start a new analysis to change them.").classes("t-body")
-            views.kv((("Prepared expression", str((s.step2 or {}).get("output", "—")), True),
-                      ("Metadata", str(s.metadata_path or "—"), True),
-                      ("Groups", f"{s.control_label} ({counts.get(s.control_label, '—')}) versus "
-                                 f"{s.case_label} ({counts.get(s.case_label, '—')})", False),
-                      ("Solver", str(run.get("solver") or "—"), False),
-                      ("Altered reactions", "BH-adjusted Fisher p < 0.05" if s.reaction_filter == "bh"
-                       else "Raw Fisher p < 0.05", False),
-                      ("Baseline run", str(run.get("path") or "—"), True))).classes("q-mt-sm")
+            with ui.element("dl").classes("kv q-mt-sm"):
+                for key, value, mono in (
+                        ("Prepared expression", str((s.step2 or {}).get("output", "—")), True),
+                        ("Metadata", str(s.metadata_path or "—"), True),
+                        ("Groups", f"{s.control_label} ({counts.get(s.control_label, '—')}) versus "
+                                   f"{s.case_label} ({counts.get(s.case_label, '—')})", False),
+                        ("Solver", str(run.get("solver") or "—"), False),
+                        ("Altered reactions", "BH-adjusted Fisher p < 0.05" if s.reaction_filter == "bh"
+                         else "Raw Fisher p < 0.05", False),
+                        ("Baseline run", str(run.get("path") or "—"), True)):
+                    with ui.element("dt"):
+                        ui.label(key)
+                    with ui.element("dd"):
+                        ui.label(value).classes("t-path" if mono else "")
             with ui.row().classes("gap-2 q-mt-md"):
                 ui.button("Go to target list", on_click=lambda: self.go(6)) \
                     .props("unelevated icon-right=arrow_forward").classes("btn-primary")
@@ -262,14 +285,14 @@ class Wizard:
         path = getattr(s, f"{kind}_path")
         info = getattr(s, f"{kind}_info")
         error = getattr(s, f"{kind}_error")
-        checking = getattr(self, f"busy_{kind}")
+        busy = getattr(self, f"busy_{kind}")
         with ui.element("div").classes("panel"):
             with ui.row().classes("items-center justify-between w-full gap-2 flex-wrap"):
                 with ui.column().classes("gap-0"):
                     ui.label(title).classes("t-h2")
                     ui.label(subtitle).classes("t-small")
                 if path is not None:
-                    status_tag = ("Checking…", "") if checking else (("Needs attention", "err") if error or (
+                    status_tag = ("Checking…", "") if busy else (("Needs attention", "err") if error or (
                         info and info.get("problems")) else ("Ready", "ok") if info else ("", ""))
                     if status_tag[0]:
                         tag(*status_tag)
@@ -279,18 +302,41 @@ class Wizard:
                           on_click=lambda k=kind: (self.replacing.add(k), self.refresh())) \
                     .props("flat dense").classes("btn-quiet self-start")
             elif not locked:
-                self.source_row(kind, "Drop a file here, or click to choose one", ".tsv,.gz,.txt,.tsv.gz",
-                                "expression.tsv.gz" if kind == "expression" else "metadata.tsv")
+                with ui.row().classes("w-full gap-4 items-stretch flex-wrap q-mt-sm"):
+                    with ui.element("div").classes("dropzone").style("flex: 1 1 300px; min-width: 0"):
+                        ui.upload(label="Drop a file here, or click to choose one", auto_upload=True,
+                                  max_file_size=4 * 1024 ** 3,
+                                  on_upload=lambda e, k=kind: self.uploaded(k, e),
+                                  on_rejected=lambda: ui.notify("That file was rejected (too large).", type="negative")) \
+                            .props('accept=".tsv,.gz,.txt,.tsv.gz" flat bordered=false hide-upload-btn color=transparent text-color=primary') \
+                            .classes("w-full")
+                    with ui.column().classes("gap-2").style("flex: 1 1 300px; min-width: 0"):
+                        ui.label("Or use a file on this computer").classes("t-small")
+                        field = ui.input(placeholder="/path/to/" + ("expression.tsv.gz" if kind == "expression" else "metadata.tsv"),
+                                         value=self.path_inputs.get(kind, "")) \
+                            .props("outlined dense clearable").classes("w-full")
+                        field.on_value_change(lambda e, k=kind: self.path_inputs.__setitem__(k, e.value or ""))
+                        field.on("keydown.enter", lambda k=kind: self.use_path(k))
+                        ui.button("Use this path", on_click=lambda k=kind: self.use_path(k)) \
+                            .props("outline").classes("self-start")
             if path is not None:
-                self.file_row(getattr(s, f"{kind}_name"), path, icon=True)
-            if checking:
-                busy("Checking the file…")
+                with ui.row().classes("items-center gap-2 w-full q-mt-sm"):
+                    name = getattr(s, f"{kind}_name") or path.name
+                    ui.html(f'<span class="file-chip"><i class="q-icon material-icons" aria-hidden="true">description</i>'
+                            f'<span>{html.escape(name)}</span></span>', sanitize=False)
+                    ui.label(str(path)).classes("t-path min-w-0").style("flex: 1 1 200px")
+            if busy:
+                with ui.row().classes("items-center gap-2"):
+                    ui.spinner(size="sm")
+                    ui.label("Checking the file…").classes("t-small")
             elif error:
                 note("error", html.escape(error), title="This file cannot be used yet")
             elif info and kind == "expression":
                 self.expression_summary(info)
             elif info and kind == "metadata":
                 self.metadata_summary(info)
+            elif kind == "metadata" and s.expression_info is None and path is None:
+                pass
 
     def expression_summary(self, info: dict) -> None:
         samples = info.get("samples") or []
@@ -313,49 +359,25 @@ class Wizard:
                 tag(f"{label}: {count} samples")
         problems = info.get("problems") or []
         if problems:
-            views.problem_list(problems, "Fix these metadata problems to continue")
+            items = "".join(f"<li>{html.escape(p)}</li>" for p in problems)
+            note("error", f'<ul style="margin:4px 0 0; padding-left:18px">{items}</ul>',
+                 title="Fix these metadata problems to continue")
         elif self.s.expression_info is None:
             note("info", "Add the expression matrix too, so sample IDs can be matched.")
         else:
             note("ok", "Sample IDs match the expression columns.")
 
-    def source_row(self, kind: str, label: str, accept: str, example: str, extra=None) -> None:
-        """Drop zone plus a typed-path field for one input file (expression, metadata or targets)."""
-        with ui.row().classes("w-full gap-4 items-stretch flex-wrap q-mt-sm"):
-            with ui.element("div").classes("dropzone").style("flex: 1 1 300px; min-width: 0"):
-                ui.upload(label=label, auto_upload=True, max_file_size=4 * 1024 ** 3,
-                          on_upload=lambda e: self.uploaded(kind, e),
-                          on_rejected=lambda: ui.notify("That file was rejected (too large).", type="negative")) \
-                    .props(f'accept="{accept}" flat bordered=false hide-upload-btn color=transparent text-color=primary') \
-                    .classes("w-full")
-            with ui.column().classes("gap-2").style("flex: 1 1 300px; min-width: 0"):
-                ui.label("Or use a file on this computer").classes("t-small")
-                field = ui.input(placeholder="/path/to/" + example, value=self.path_inputs.get(kind, "")) \
-                    .props("outlined dense clearable").classes("w-full")
-                field.on_value_change(lambda e: self.path_inputs.__setitem__(kind, e.value or ""))
-                field.on("keydown.enter", lambda: self.use_path(kind))
-                with ui.row().classes("gap-2"):
-                    ui.button("Use this path", on_click=lambda: self.use_path(kind)).props("outline")
-                    if extra is not None:
-                        extra()
-
-    @staticmethod
-    def file_row(name: str | None, path: Path, icon: bool = False) -> None:
-        with ui.row().classes("items-center gap-2 w-full q-mt-sm"):
-            symbol = '<i class="q-icon material-icons" aria-hidden="true">description</i>' if icon else ""
-            ui.html(f'<span class="file-chip">{symbol}<span>{html.escape(name or path.name)}</span></span>',
-                    sanitize=False)
-            ui.label(str(path)).classes("t-path min-w-0").style("flex: 1 1 200px")
-
     async def uploaded(self, kind: str, event) -> None:
         if JOBS.busy:
             ui.notify("Inputs are locked while an analysis runs.", type="warning")
             return
-        destination = self.s.upload_folder() / f"{kind}_{util.safe_name(event.file.name)}"
+        upload = event.sender
+        folder = self.s.upload_folder()
+        name = util.safe_name(event.file.name)
+        destination = folder / f"{kind}_{name}"
         await event.file.save(destination)
-        event.sender.reset()
-        await (self.set_targets(destination, event.file.name) if kind == "targets"
-               else self.set_file(kind, destination, event.file.name, demo=False))
+        upload.reset()
+        await self.set_file(kind, destination, event.file.name, demo=False)
 
     async def use_path(self, kind: str) -> None:
         if JOBS.busy:
@@ -363,11 +385,9 @@ class Wizard:
             return
         raw = (self.path_inputs.get(kind) or "").strip().strip('"').strip("'")
         if not raw:
-            ui.notify(f"Type the location of {'the target list' if kind == 'targets' else 'the file'} first.",
-                      type="warning")
+            ui.notify("Type the location of the file first.", type="warning")
             return
-        path = Path(raw).expanduser()
-        await (self.set_targets(path, None) if kind == "targets" else self.set_file(kind, path, None, demo=False))
+        await self.set_file(kind, Path(raw).expanduser(), None, demo=False)
 
     async def use_demo(self) -> None:
         if JOBS.busy:
@@ -380,9 +400,6 @@ class Wizard:
 
     async def set_file(self, kind: str, path: Path, name: str | None, demo: bool, refresh: bool = True) -> None:
         s = self.s
-        if self.busy_expression or self.busy_metadata:  # an older check would overwrite this file's result
-            ui.notify("A file is still being checked. Try again in a moment.", type="warning")
-            return
         self.replacing.discard(kind)
         if demo:
             self.path_inputs.pop(kind, None)
@@ -408,7 +425,7 @@ class Wizard:
                     s.metadata_info = await run.io_bound(core.inspect_metadata, s.metadata_path, samples)
                     s.metadata_error = None
                 except (core.InputError, OSError, ValueError) as exc:
-                    s.metadata_info, s.metadata_error = None, _plain_error(exc)
+                    s.metadata_info, s.metadata_error = None, str(exc)
         except (core.InputError, OSError, ValueError) as exc:
             setattr(s, f"{kind}_error", _plain_error(exc))
         finally:
@@ -483,13 +500,16 @@ class Wizard:
         with ui.element("div").classes("panel"):
             ui.label("Choose the solver").classes("t-h2")
             ui.label("iMAT solves one optimisation problem per sample on the full Human-GEM model. "
-                     "Gurobi is strongly recommended: it solves the full model quickly. GLPK is free but very slow.").classes("t-body")
+                     "Choose an available MILP solver. All options use the original dense iMAT formulation; speed and alternative optimal solutions can differ.").classes("t-body")
             if self.checking_gurobi or s.gurobi is None:
-                busy("Checking whether Gurobi can start on this computer…").classes("q-mt-sm")
-                return
-            works = bool(s.gurobi.get("license_works"))
+                with ui.row().classes("items-center gap-2 q-mt-sm"):
+                    ui.spinner(size="sm")
+                    ui.label("Checking whether Gurobi can start on this computer…").classes("t-small")
+            works = bool((s.gurobi or {}).get("license_works"))
             with ui.column().classes("gap-3 w-full q-mt-sm"):
-                if works:
+                if s.gurobi is None or self.checking_gurobi:
+                    pass  # Other solvers remain visible while Gurobi is checked.
+                elif works:
                     self.choice("GUROBI", "Gurobi (recommended)",
                                 "A working Gurobi license was found on this computer.", locked)
                 elif not s.gurobi.get("package", True):
@@ -497,16 +517,27 @@ class Wizard:
                          "request (internet needed); then the tool checks for a license again.",
                          title="Gurobi package not installed")
                     if self.installing_gurobi:
-                        busy("Installing the Gurobi Python package (one time)…")
+                        with ui.row().classes("items-center gap-2"):
+                            ui.spinner(size="sm")
+                            ui.label("Installing the Gurobi Python package (one time)…").classes("t-small")
                     else:
                         ui.button("Install the Gurobi package and check again", icon="download",
-                                  on_click=self.ensure_gurobi_package).props("outline").set_enabled(not locked)
+                                  on_click=self.install_and_recheck).props("outline").set_enabled(not locked)
                 else:
                     note("warn", html.escape(s.gurobi.get("message") or "Gurobi is not available."),
                          title="No working Gurobi license found")
                 self.choice("GUROBI_LIC", "Gurobi with a license file",
                             "Point to your gurobi.lic file. It stays where it is; only its location is used "
                             "for this run.", locked, extra=self.license_box)
+                for key, detail in OPTIONAL_SOLVERS.items():
+                    self.choice(key, detail["title"], detail["description"], locked or IS_FAKE,
+                                extra=lambda disabled, k=key: self.optional_solver_box(k, disabled))
+                    if s.solver_choice == key:
+                        status = s.optional_solver_status.get(key)
+                        if status and not status.get("ready"):
+                            note("warn", html.escape(status["message"]), title=status["title"])
+                        elif status and status.get("ready"):
+                            note("ok", html.escape(status["message"]), title="Compatibility test passed")
                 self.choice("GLPK", "GLPK (free, built in)",
                             "No license needed. Supported, but very slow on the full model.", locked)
                 if mock_allowed():
@@ -515,9 +546,71 @@ class Wizard:
                                 "Never use for real results.", locked)
             if s.solver_choice == "GLPK":
                 note("warn", html.escape(GLPK_WARNING), title="GLPK is very slow")
+            elif s.solver_choice in OPTIONAL_SOLVERS:
+                note("info", "The dense matrix is unchanged, but alternative optimal reaction sets may differ "
+                     "between solvers. Full Human-GEM validation is still required.", title="Scientific reproducibility")
+
+        self.model_options(locked)
         self.analysis_options(locked)
         self.nav_row(2, 4, "Continue to run", s.solver_ready() and s.groups_ready(),
-                     "Choose a solver that is ready to use.")
+                     "Choose a solver that is ready to use." if s.model_ready()
+                     else "Check the custom model file, or choose the bundled Human-GEM 1.12.0.")
+
+    def model_options(self, locked: bool) -> None:
+        s = self.s
+        with ui.element("div").classes("panel"):
+            ui.label("Metabolic model").classes("t-h2")
+            ui.label("The genome-scale model iMAT runs on. The bundled Human-GEM 1.12.0 is the verified default; "
+                     "you can use another SBML file, for example a newer Human-GEM release.").classes("t-body")
+            with ui.column().classes("gap-3 w-full q-mt-sm"):
+                self.choice("default", "Human-GEM 1.12.0 (bundled, verified)",
+                            "Checked against the original results. Recommended.", locked,
+                            current=s.model_choice, pick=self.pick_model)
+                self.choice("custom", "My own SBML model file",
+                            "Point to an SBML (.xml) file, e.g. a Human-GEM release from "
+                            "github.com/SysBioChalmers/Human-GEM. Gene IDs must match your expression file "
+                            "(Ensembl for Human-GEM). Results are not verified against the original tool.",
+                            locked, extra=self.model_box, current=s.model_choice, pick=self.pick_model)
+
+    def pick_model(self, key: str) -> None:
+        s = self.s
+        if s.model_choice != key:
+            s.model_choice = key
+            model_source.select(s.selected_model())
+            s.reset_downstream(3)
+            self.refresh()
+
+    def model_box(self, locked: bool) -> None:
+        s = self.s
+        with ui.row().classes("w-full items-center gap-2 q-mt-xs flex-wrap").on("click.stop", lambda: None):
+            field = ui.input(placeholder=r"C:\models\Human-GEM.xml", value=s.model_path) \
+                .props("outlined dense").classes("min-w-0").style("flex: 1 1 260px")
+            field.on_value_change(lambda e: setattr(s, "model_path", e.value or ""))
+            field.on("keydown.enter", self.check_model)
+            ui.button("Check model", icon="fact_check", on_click=self.check_model).props("outline dense") \
+                .set_enabled(not locked and not self.checking_model)
+        if self.checking_model:
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner(size="sm")
+                ui.label("Reading the model (about a minute for a full Human-GEM)…").classes("t-small")
+        elif s.model_status is not None:
+            ok = bool(s.model_status.get("ok"))
+            note("ok" if ok else "error", html.escape(s.model_status.get("message") or ""))
+
+    async def check_model(self) -> None:
+        s = self.s
+        if self.checking_model:
+            return
+        self.checking_model = True
+        self.refresh()
+        try:
+            s.model_status = await run.io_bound(model_source.inspect_model, s.model_path)
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            s.model_status = {"ok": False, "message": f"The model could not be checked: {exc}"}
+        self.checking_model = False
+        model_source.select(s.selected_model())
+        s.reset_downstream(3)
+        self.refresh()
 
     def analysis_options(self, locked: bool) -> None:
         s = self.s
@@ -534,15 +627,20 @@ class Wizard:
                             "BH correction across ~13,000 reactions is very conservative; with small cohorts it "
                             "often leaves no altered reactions for the pathway analysis.", locked,
                             current=s.reaction_filter, pick=self.pick_filter)
-            with ui.expansion("Advanced", icon="tune").classes("w-full q-mt-sm"):
+            with ui.expansion("Run efficiency", icon="speed").classes("w-full q-mt-sm"):
                 with ui.row().classes("items-center gap-4 flex-wrap"):
-                    ui.label("Parallel workers").classes("t-h3")
-                    toggle = ui.toggle({0: "Auto", 1: "1", 2: "2"}, value=s.workers or 0,
+                    ui.label("Adaptive resource management").classes("t-h3")
+                    from resource_manager import cpu_slots
+                    limits = {0: "Adaptive (automatic)", **{i: str(i) for i in range(1, cpu_slots()+1)}}
+                    if s.workers and s.workers not in limits:
+                        limits[s.workers] = str(s.workers)
+                    toggle = ui.select(limits, value=s.workers or 0, label="Worker limit",
                                        on_change=lambda e: setattr(s, "workers", int(e.value) or None)) \
-                        .props("no-caps unelevated toggle-color=primary")
+                        .classes("min-w-[200px]")
                     toggle.set_enabled(not locked)
-                ui.label("Each worker loads the full model and needs about 5 GB of RAM. Auto uses two workers "
-                         "when the computer has enough memory.").classes("t-small")
+                ui.label("Adaptive starts with one worker, then adds workers if CPU and available memory "
+                         "allow it. A manual limit is a maximum, not a forced count. Running samples are never "
+                         "interrupted to reduce resource use.").classes("t-small")
 
     def pick_filter(self, key: str) -> None:
         if self.s.reaction_filter != key:
@@ -571,6 +669,78 @@ class Wizard:
             self.s.solver_choice = key
             self.s.reset_downstream(4)
             self.refresh()
+            if key in OPTIONAL_SOLVERS and key not in self.s.optional_solver_status and not IS_FAKE:
+                async def probe_selected():
+                    await self.check_optional_solver(key)
+                with self.anchor:
+                    ui.timer(0.05, probe_selected, once=True)
+
+    def optional_solver_box(self, key: str, locked: bool) -> None:
+        s = self.s
+        status = s.optional_solver_status.get(key)
+        with ui.column().classes("gap-1 w-full").on("click.stop", lambda: None):
+            if s.optional_installing:
+                with ui.row().classes("items-center gap-2"):
+                    ui.spinner(size="sm")
+                    ui.label("Installing an optional solver package… Restart may be required.").classes("t-small")
+            elif key in self.checking_optional:
+                with ui.row().classes("items-center gap-2"):
+                    ui.spinner(size="sm")
+                    ui.label("Checking package, native library and a small iMAT solve…").classes("t-small")
+            else:
+                ui.label("Not verified on this computer." if not status else
+                         "Ready (small iMAT test passed)." if status.get("ready") else "Not ready. See warning below.").classes("t-small")
+                async def recheck():
+                    await self.check_optional_solver(key)
+                ui.button("Check again" if status else "Check solver", icon="refresh",
+                          on_click=recheck).props("outline dense").set_enabled(not locked and not (status or {}).get("restart_required"))
+                if status and not status.get("package"):
+                    async def install():
+                        await self.install_optional_solver(key)
+                    ui.button("Install package", icon="download", on_click=install).props("outline").set_enabled(not locked and not JOBS.busy)
+                    ui.label("Or install manually in the tool environment, restart, then check again:").classes("t-small")
+                    ui.label(install_command(key)).classes("t-path break-all")
+                ui.link("Solver documentation / license", OPTIONAL_SOLVERS[key]["url"], new_tab=True).classes("t-small")
+
+    async def check_optional_solver(self, key: str) -> None:
+        s = self.s
+        if key in self.checking_optional or JOBS.busy or IS_FAKE or s.optional_installing:
+            return
+        if key not in OPTIONAL_SOLVERS:
+            return
+        if s.optional_solver_status.get(key, {}).get("restart_required"):
+            return
+        self.checking_optional.add(key)
+        s.optional_solver_status.pop(key, None)
+        s.touch()
+        self.refresh()
+        try:
+            s.optional_solver_status[key] = await run.io_bound(solver_status, key)
+        except Exception as exc:
+            s.optional_solver_status[key] = {"ready": False, "package": True,
+                                             "title": "Solver check failed", "message": str(exc)}
+        finally:
+            self.checking_optional.discard(key)
+            s.touch()
+            self.refresh()
+
+    async def install_optional_solver(self, key: str) -> None:
+        s = self.s
+        if JOBS.busy or s.optional_installing or self.installing_gurobi or self.checking_optional or IS_FAKE or key not in OPTIONAL_SOLVERS:
+            return
+        s.optional_installing = True
+        s.optional_solver_status.pop(key, None)
+        s.touch()
+        self.refresh()
+        try:
+            s.optional_solver_status[key] = await run.io_bound(install_solver_package, key)
+        except Exception as exc:
+            s.optional_solver_status[key] = {"ready": False, "package": False,
+                                             "title": "Solver installation failed", "message": str(exc)}
+        finally:
+            s.optional_installing = False
+            s.touch()
+            self.refresh()
 
     def license_box(self, locked: bool) -> None:
         s = self.s
@@ -581,10 +751,14 @@ class Wizard:
             field.on("keydown.enter", self.check_license)
             ui.button("Check license", icon="key", on_click=self.check_license).props("outline dense")
         if self.installing_gurobi:
-            busy("Installing the Gurobi Python package (one time)… This needs internet access and can take "
-                 "a minute.")
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner(size="sm")
+                ui.label("Installing the Gurobi Python package (one time)… This needs internet access and "
+                         "can take a minute.").classes("t-small")
         elif self.checking_license:
-            busy("Starting Gurobi with this license…")
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner(size="sm")
+                ui.label("Starting Gurobi with this license…").classes("t-small")
         elif s.license_status is not None:
             ok = bool(s.license_status.get("license_works"))
             note("ok" if ok else "error", html.escape(s.license_status.get("message") or ""))
@@ -593,7 +767,10 @@ class Wizard:
         if self.checking_gurobi or self.s.gurobi is not None:
             return
         self.checking_gurobi = True
-        self.s.gurobi = await _gurobi_status()
+        try:
+            self.s.gurobi = await run.io_bound(core.gurobi_status, None, probe_gurobi())
+        except Exception as exc:  # noqa: BLE001 - shown to the user
+            self.s.gurobi = {"package": False, "license_works": False, "message": f"Gurobi check failed: {exc}"}
         self.checking_gurobi = False
         if self.s.solver_choice is None and self.s.gurobi.get("license_works"):
             self.s.solver_choice = "GUROBI"
@@ -603,8 +780,13 @@ class Wizard:
     async def ensure_gurobi_package(self) -> bool:
         """Install gurobipy once if it is missing (shown with a spinner); False if that failed."""
         s = self.s
+        if s.optional_installing:
+            return False
         if s.gurobi is None:
-            s.gurobi = await _gurobi_status()
+            try:
+                s.gurobi = await run.io_bound(core.gurobi_status, None, probe_gurobi())
+            except Exception as exc:  # noqa: BLE001
+                s.gurobi = {"package": False, "license_works": False, "message": f"Gurobi check failed: {exc}"}
         if s.gurobi.get("package", True):
             return True
         self.installing_gurobi = True
@@ -620,17 +802,21 @@ class Wizard:
             s.license_status = {"license_works": False,
                                 "message": "The Gurobi Python package could not be installed. Check the internet "
                                            "connection and try again, or choose GLPK." + (f" ({error})" if error else "")}
-            with self.anchor:  # the license box (which shows license_status) may not be open
-                ui.notify(s.license_status["message"], type="negative")
             s.touch()
             self.refresh()
             return False
-        s.gurobi = await _gurobi_status(package=True)
+        try:
+            s.gurobi = await run.io_bound(core.gurobi_status, None, probe_gurobi())
+        except Exception as exc:  # noqa: BLE001
+            s.gurobi = {"package": True, "license_works": False, "message": f"Gurobi check failed: {exc}"}
         if s.gurobi.get("license_works") and s.solver_choice in (None, "GUROBI_LIC"):
             s.solver_choice = "GUROBI"
         s.touch()
         self.refresh()
         return True
+
+    async def install_and_recheck(self) -> None:
+        await self.ensure_gurobi_package()
 
     async def check_license(self) -> None:
         s = self.s
@@ -642,7 +828,10 @@ class Wizard:
             return
         self.checking_license = True
         self.refresh()
-        s.license_status = await _gurobi_status(Path(raw).expanduser(), package=True, what="License check")
+        try:
+            s.license_status = await run.io_bound(core.gurobi_status, Path(raw).expanduser(), probe_gurobi())
+        except Exception as exc:  # noqa: BLE001
+            s.license_status = {"license_works": False, "message": f"License check failed: {exc}"}
         self.checking_license = False
         s.touch()
         self.refresh()
@@ -652,20 +841,28 @@ class Wizard:
     def setup_summary(self) -> None:
         s = self.s
         counts = (s.metadata_info or {}).get("counts") or {}
-        views.kv((("Expression", s.expression_name or (s.expression_path.name if s.expression_path else "—"), False),
-                  ("Metadata", s.metadata_name or (s.metadata_path.name if s.metadata_path else "—"), False),
-                  ("Groups", f"{s.control_label} ({counts.get(s.control_label, 0)}) versus "
-                             f"{s.case_label} ({counts.get(s.case_label, 0)})", False),
-                  ("Solver", {"GUROBI": "Gurobi", "GUROBI_LIC": "Gurobi (license file)", "GLPK": "GLPK",
-                              "MOCK": "Mock (testing only)"}.get(s.solver_choice or "", "—"), False),
-                  ("Altered reactions", "BH-adjusted Fisher p < 0.05 (not recommended)" if s.reaction_filter == "bh"
-                   else "Raw Fisher p < 0.05", False),
-                  ("Parallel workers", str(s.workers) if s.workers else "Auto", False),
-                  ("Results go to", str(RESULTS_ROOT), True)))
+        with ui.element("dl").classes("kv"):
+            for key, value in (
+                    ("Expression", s.expression_name or (s.expression_path.name if s.expression_path else "—")),
+                    ("Metadata", s.metadata_name or (s.metadata_path.name if s.metadata_path else "—")),
+                    ("Groups", f"{s.control_label} ({counts.get(s.control_label, 0)}) versus "
+                               f"{s.case_label} ({counts.get(s.case_label, 0)})"),
+                    ("Solver", {"GUROBI": "Gurobi", "GUROBI_LIC": "Gurobi (license file)", "GLPK": "GLPK",
+                                "MOCK": "Mock (testing only)", **{k: v["name"] for k, v in OPTIONAL_SOLVERS.items()}}.get(s.solver_choice or "", "—")),
+                    ("Altered reactions", "BH-adjusted Fisher p < 0.05 (not recommended)" if s.reaction_filter == "bh"
+                     else "Raw Fisher p < 0.05"),
+                    ("Model", (s.model_status or {}).get("name", "Custom model") if s.model_choice == "custom"
+                     else "Human-GEM 1.12.0 (bundled, verified)"),
+                    ("Worker limit", str(s.workers) if s.workers else "Adaptive"),
+                    ("Results go to", str(RESULTS_ROOT))):
+                with ui.element("dt"):
+                    ui.label(key)
+                with ui.element("dd"):
+                    ui.label(value).classes("t-path" if key == "Results go to" else "")
 
     def step_run(self) -> None:
         s = self.s
-        job = JOBS.of("baseline")
+        job = JOBS.current if JOBS.current and JOBS.current.kind == "baseline" else None
         with ui.element("div").classes("panel"):
             with ui.row().classes("items-start justify-between w-full gap-3 flex-wrap"):
                 with ui.column().classes("gap-1 min-w-0"):
@@ -704,18 +901,26 @@ class Wizard:
             self.nav_row(3, 5 if s.baseline_run else None, "View results", True)
 
     def workers_text(self, job: Job | None) -> str:
+        if job is not None and job.workers:
+            return f"peak {job.workers} worker" + ("" if job.workers == 1 else "s")
+        if self.s.workers:
+            return f"up to {self.s.workers} worker" + ("" if self.s.workers == 1 else "s")
         env = os.environ.get("IMAT_WORKERS", "").strip()
-        count = (job.workers if job is not None else None) or self.s.workers or (int(env) if env in {"1", "2"} else 0)
-        return _plural(count, "worker") if count else \
-            "workers: automatic, 2 if about 12 GB of memory is free, otherwise 1"
+        if env.isdigit() and int(env) > 0:
+            return f"up to {env} worker" + ("" if env == "1" else "s")
+        return "adaptive CPU and memory allocation"
 
     def start_baseline(self) -> None:
         s = self.s
         if JOBS.busy:
             ui.notify("Another analysis is already running.", type="warning")
             return
+        if not s.solver_ready():
+            ui.notify("Check the selected solver before running.", type="warning")
+            return
         expression, metadata, solver, control = s.expression_path, s.metadata_path, s.solver, s.control_label
         reaction_filter, workers = s.reaction_filter, s.workers
+        model_source.select(s.selected_model())  # worker processes inherit the model choice
         # The previous run's results stay reachable until this run completes successfully.
         new_step2: dict = {}
 
@@ -733,16 +938,17 @@ class Wizard:
             return info
 
         def finished(job: Job) -> None:
-            s.step2 = dict(new_step2)
-            s.baseline = job.result
-            s.target_result = s.target_run = None
-            s.targets_info = None
-            try:
-                s.baseline_run = core.load_run(job.result["output"])
-            except Exception as exc:  # noqa: BLE001 - step 5 retries and shows the problem
-                s.baseline_run = None
-                job.error = f"The run finished, but its results could not be read yet: {exc}"
-            s.step = 5
+            if job.status == "done":
+                s.step2 = dict(new_step2)
+                s.baseline = job.result
+                s.target_result = s.target_run = None
+                s.targets_info = None
+                try:
+                    s.baseline_run = core.load_run(job.result["output"])
+                except Exception as exc:  # noqa: BLE001 - step 5 retries and shows the problem
+                    s.baseline_run = None
+                    job.error = f"The run finished, but its results could not be read yet: {exc}"
+                s.step = 5
 
         JOBS.start("baseline", f"expression-only analysis, {control} vs {s.case_label}, solver {solver}",
                    work, finished)
@@ -765,8 +971,8 @@ class Wizard:
         if s.baseline_run is None:
             note("info", "No results yet. Run the analysis first.")
             return
-        job = JOBS.of("baseline")
-        if job is not None and job.running:
+        job = JOBS.current
+        if job is not None and job.kind == "baseline" and job.running:
             note("info", "A new run is in progress (step 4). These are the results of the previous run; they are "
                  "replaced when the new run finishes.", title="Previous results")
         with ui.element("div").classes("panel"):
@@ -784,12 +990,14 @@ class Wizard:
                         .props("unelevated icon-right=arrow_forward").classes("btn-primary")
 
     def new_analysis(self) -> None:
-        if JOBS.busy:
+        if JOBS.busy or self.s.optional_installing:
             ui.notify("Wait for the running analysis to finish or cancel it first.", type="warning")
             return
         fresh = Session(folder=self.s.folder, gurobi=self.s.gurobi, solver_choice=self.s.solver_choice,
+                        optional_solver_status=dict(self.s.optional_solver_status),
                         license_path=self.s.license_path, license_status=self.s.license_status,
-                        version=self.s.version + 1)
+                        model_choice=self.s.model_choice, model_path=self.s.model_path,
+                        model_status=self.s.model_status, version=self.s.version + 1)
         self.s.__dict__.update(fresh.__dict__)
         self.refresh()
 
@@ -797,7 +1005,7 @@ class Wizard:
 
     def step_targets(self) -> None:
         s = self.s
-        job = JOBS.of("target")
+        job = JOBS.current if JOBS.current and JOBS.current.kind == "target" else None
         if s.baseline_run is None:
             note("info", "Run the expression-only analysis first; the target stage builds on it.")
             return
@@ -813,21 +1021,39 @@ class Wizard:
                 ui.label("Tab-separated columns sample_id and gene_id; reason is optional. Genes must map to "
                          "Human-GEM; control samples are rejected.").classes("t-small")
             if not locked:
-                def demo() -> None:
-                    ui.button("Use demo target list", icon="science",
-                              on_click=lambda: self.set_targets(DEMO_TARGETS, None)).props("flat dense")
-                self.source_row("targets", "Drop a target list here or click to browse", ".tsv,.txt",
-                                "low_targets.tsv", extra=demo if s.using_demo else None)
+                with ui.row().classes("w-full gap-4 items-stretch flex-wrap q-mt-sm"):
+                    with ui.element("div").classes("dropzone").style("flex: 1 1 300px; min-width: 0"):
+                        ui.upload(label="Drop a target list here or click to browse", auto_upload=True,
+                                  on_upload=self.targets_uploaded) \
+                            .props('accept=".tsv,.txt" flat bordered=false hide-upload-btn').classes("w-full")
+                    with ui.column().classes("gap-2").style("flex: 1 1 300px; min-width: 0"):
+                        ui.label("Or use a file on this computer").classes("t-small")
+                        field = ui.input(placeholder="/path/to/low_targets.tsv",
+                                         value=self.path_inputs.get("targets", "")) \
+                            .props("outlined dense clearable").classes("w-full")
+                        field.on_value_change(lambda e: self.path_inputs.__setitem__("targets", e.value or ""))
+                        with ui.row().classes("gap-2"):
+                            ui.button("Use this path", on_click=self.targets_path_used).props("outline")
+                            if s.using_demo:
+                                ui.button("Use demo target list", icon="science",
+                                          on_click=lambda: self.set_targets(DEMO_TARGETS, None)).props("flat dense")
             if s.targets_path is not None:
-                self.file_row(s.targets_name, s.targets_path)
+                with ui.row().classes("items-center gap-2 w-full q-mt-sm"):
+                    ui.html(f'<span class="file-chip"><span>{html.escape(s.targets_name or s.targets_path.name)}'
+                            '</span></span>', sanitize=False)
+                    ui.label(str(s.targets_path)).classes("t-path min-w-0").style("flex: 1 1 200px")
             if self.busy_targets:
-                busy("Checking the target list…")
+                with ui.row().classes("items-center gap-2"):
+                    ui.spinner(size="sm")
+                    ui.label("Checking the target list…").classes("t-small")
             elif s.targets_error:
                 note("error", html.escape(s.targets_error), title="This target list cannot be used yet")
             elif s.targets_info:
                 problems = s.targets_info.get("problems") or []
                 if problems:
-                    views.problem_list(problems, "Fix these target-list problems to continue")
+                    items = "".join(f"<li>{html.escape(p)}</li>" for p in problems)
+                    note("error", f'<ul style="margin:4px 0 0; padding-left:18px">{items}</ul>',
+                         title="Fix these target-list problems to continue")
                 else:
                     samples = s.targets_info.get("samples") or []
                     note("ok", f"{util.fmt_int(s.targets_info.get('pairs'))} sample-gene pairs in "
@@ -860,11 +1086,23 @@ class Wizard:
         if not JOBS.busy:
             self.nav_row(5, None, "", False)
 
+    async def targets_uploaded(self, event) -> None:
+        if JOBS.busy:
+            return
+        destination = self.s.upload_folder() / f"targets_{util.safe_name(event.file.name)}"
+        await event.file.save(destination)
+        event.sender.reset()
+        await self.set_targets(destination, event.file.name)
+
+    async def targets_path_used(self) -> None:
+        raw = (self.path_inputs.get("targets") or "").strip().strip('"').strip("'")
+        if not raw:
+            ui.notify("Type the location of the target list first.", type="warning")
+            return
+        await self.set_targets(Path(raw).expanduser(), None)
+
     async def set_targets(self, path: Path, name: str | None) -> None:
         s = self.s
-        if self.busy_targets:  # an older check would overwrite this list's result
-            ui.notify("A target list is still being checked. Try again in a moment.", type="warning")
-            return
         s.targets_path, s.targets_name, s.targets_info, s.targets_error = path, name, None, None
         self.busy_targets = True
         self.refresh()
@@ -872,18 +1110,18 @@ class Wizard:
             s.targets_info = await run.io_bound(core.inspect_targets, path, s.step2, s.metadata_path, s.control_label)
         except (core.InputError, OSError, ValueError, KeyError) as exc:
             s.targets_error = _plain_error(exc)
-        finally:  # never leave the spinner on after an unexpected error
-            self.busy_targets = False
+        self.busy_targets = False
         s.touch()
         self.refresh()
 
     def start_targets(self) -> None:
         s = self.s
-        if JOBS.busy:
+        if JOBS.busy or s.optional_installing:
             ui.notify("Another analysis is already running.", type="warning")
             return
         step2, metadata, baseline, targets = s.step2, s.metadata_path, s.baseline, s.targets_path
         workers = s.workers
+        model_source.select(s.selected_model())
         s.target_result = s.target_run = None
 
         def work(ctx):
@@ -892,26 +1130,16 @@ class Wizard:
                                             **optional)
 
         def finished(job: Job) -> None:
-            s.target_result = job.result
-            try:
-                s.target_run = core.load_run(job.result["output"])
-            except Exception as exc:  # noqa: BLE001 - step 6 retries and shows the problem
-                s.target_run = None
-                job.error = f"The run finished, but its results could not be read yet: {exc}"
+            if job.status == "done":
+                s.target_result = job.result
+                try:
+                    s.target_run = core.load_run(job.result["output"])
+                except Exception as exc:  # noqa: BLE001 - step 6 retries and shows the problem
+                    s.target_run = None
+                    job.error = f"The run finished, but its results could not be read yet: {exc}"
 
         JOBS.start("target", f"target zeroing with {targets.name}", work, finished)
         self.refresh()
-
-
-async def _gurobi_status(license_path: Path | None = None, package: bool = False, what: str = "Gurobi check") -> dict:
-    try:
-        return await run.io_bound(core.gurobi_status, license_path, probe_gurobi())
-    except Exception as exc:  # noqa: BLE001 - shown to the user
-        return {"package": package, "license_works": False, "message": f"{what} failed: {exc}"}
-
-
-def _plural(count: int, word: str) -> str:
-    return f"{count} {word}" + ("" if count == 1 else "s")
 
 
 def _plain_error(exc: Exception) -> str:
@@ -965,11 +1193,13 @@ def history() -> None:
                         ui.button("Start a new analysis", icon="add", on_click=lambda: ui.navigate.to("/")) \
                             .props("unelevated").classes("btn-primary q-mt-md")
                 else:
-                    ui.label(_plural(len(runs), "run")).classes("t-small")
+                    ui.label(f"{len(runs)} run" + ("" if len(runs) == 1 else "s")).classes("t-small")
                     views.run_list(runs, _run_url)
 
         with container:
-            busy("Reading the results folder…")
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner(size="sm")
+                ui.label("Reading the results folder…").classes("t-small")
         ui.timer(0.01, load, once=True)
 
 
@@ -1025,9 +1255,8 @@ async def run_page(path: str = "", example: int = 0) -> None:
             return
         if JOBS.busy and entry.get("status") == "running":
             note("info", "This run is still in progress. Follow it under New analysis.")
-        illustrate = bool(example) and _no_significant_pathways([entry])
         with ui.element("div").classes("panel"):
-            views.results_view(entry, example=illustrate)
+            views.results_view(entry, example=bool(example) and _no_significant_pathways([entry]))
         if not example and _can_continue(entry):
             with ui.element("div").classes("panel"):
                 with ui.row().classes("items-center justify-between w-full gap-4 flex-wrap"):
@@ -1037,7 +1266,7 @@ async def run_page(path: str = "", example: int = 0) -> None:
                                  "The current wizard inputs are replaced.").classes("t-body")
                     ui.button("Use this run for a target list", on_click=lambda: _continue_from(entry)) \
                         .props("unelevated icon-right=arrow_forward").classes("btn-primary")
-        if illustrate:
+        if example and _no_significant_pathways([entry]):
             await views.illustrative_panel()
 
 
@@ -1048,25 +1277,55 @@ def _can_continue(entry: dict) -> bool:
             and Path(entry["metadata_path"]).is_file() and Path(step2["mapped_file"]).is_file())
 
 
+def _restore_model(fresh: Session, run_dir: Path) -> None:
+    """Continue with the model the history run used (run_info 'model'; older runs = bundled default)."""
+    import json
+    try:
+        record = json.loads((run_dir / "run_info.json").read_text(encoding="utf-8")).get("model") or {}
+    except (OSError, ValueError, AttributeError):
+        record = {}
+    if not record or record.get("default"):
+        fresh.model_choice = "default"
+        model_source.select(None)
+        return
+    fresh.model_choice, fresh.model_path = "custom", str(record.get("path") or "")
+    path = Path(fresh.model_path)
+    try:
+        same = path.is_file() and model_source.file_sha256(path) == record.get("sha256")
+    except OSError:
+        same = False
+    if same:
+        fresh.model_status = {"ok": True, "path": str(path), "name": record.get("name") or path.name,
+                              "message": f"{record.get('name') or path.name}: the model this run used."}
+        model_source.select(str(path))
+    else:
+        fresh.model_status = {"ok": False, "path": str(path),
+                              "message": f"This run used the model {record.get('name')}, which is no longer at "
+                                         f"{path} or has changed. Point to that model file again."}
+        model_source.select(None)
+
+
 def _continue_from(entry: dict) -> None:
     """Load a finished expression-only run from history as the wizard's baseline (for step 6)."""
-    if JOBS.busy:
-        ui.notify("Wait for the running analysis to finish or cancel it first.", type="warning")
+    if JOBS.busy or SESSION.optional_installing:
+        ui.notify("Wait for the running analysis or solver installation to finish first.", type="warning")
         return
     control, case = str(entry.get("control_label")), str(entry.get("case_label"))
     analysis = entry.get("analysis") or {}
     metadata = Path(entry["metadata_path"])
-    fresh = Session(folder=SESSION.folder, gurobi=SESSION.gurobi, version=SESSION.version + 1)
+    fresh = Session(folder=SESSION.folder, gurobi=SESSION.gurobi,
+                    optional_solver_status=dict(SESSION.optional_solver_status), version=SESSION.version + 1)
     fresh.metadata_path, fresh.control_label = metadata, control
     fresh.metadata_info = {"labels": [control, case], "problems": [],
                            "counts": {control: analysis.get("control_samples"), case: analysis.get("case_samples")}}
     fresh.step2 = {key: (Path(value) if isinstance(value, str) else value) for key, value in entry["step2"].items()}
-    fresh.solver_choice = {"GUROBI": "GUROBI", "GLPK": "GLPK", "MOCK": "MOCK"}.get(str(entry.get("solver")), "GLPK")
+    fresh.solver_choice = str(entry.get("solver")) if entry.get("solver") in (*REAL_SOLVERS, "MOCK") else None
     fresh.reaction_filter = views.reaction_filter(entry)
     fresh.baseline = {"output": Path(entry["path"]), "path": Path(entry["path"]), "solver": entry.get("solver"),
                       "control_label": control, "case_label": case, "reaction_filter": fresh.reaction_filter}
     fresh.baseline_run = core.load_run(entry["path"])
     fresh.using_demo = metadata.parent.resolve() == DEMO_METADATA.parent.resolve()
+    _restore_model(fresh, Path(entry["path"]))
     fresh.step = fresh.furthest = 6
     fresh.source_run = Path(entry["path"]).name
     SESSION.__dict__.update(fresh.__dict__)
@@ -1087,6 +1346,12 @@ control group reaction by reaction (two-sided Fisher exact test with Benjamini-H
 the evidence per subsystem with a reporter-like method (1,000 permutations), and draws three plots.</p>
 <p>Optionally you can list case sample and gene pairs. Those expression values are set to 0, iMAT is solved again
 for the case samples only, the control results are reused unchanged, and the statistics are repeated.</p>
+<p><b>Using another model.</b> On the Solver step, "My own SBML model file" lets you point to another SBML file,
+for example a newer Human-GEM release (github.com/SysBioChalmers/Human-GEM). The tool reads it once, indexes its
+reactions and genes, and uses it for the next runs. It must contain the reactions whose bounds the method fixes
+(MAR09034, MAR09048, MAR13082) and use the same gene IDs as your expression file (Ensembl for Human-GEM). Results
+with another model are not verified against the original tool, and runs of different models are never mixed. If a
+model cannot be read, the message says why (for example an invalid file, or a Gurobi license problem).</p>
 <h3>What you need</h3>
 <ul>
 <li>A gene-expression matrix: tab-separated <code>.tsv</code> or <code>.tsv.gz</code>, genes in rows, samples in
@@ -1106,6 +1371,10 @@ and one case group. The case label can be any name, for example Parkinson; "ad" 
 this tool; free academic licenses are available from Gurobi. If no license is found you can point to a
 <code>gurobi.lic</code> file; it stays where it is and only its location is used.</p>
 <p>{html.escape(GLPK_WARNING)}</p>
+<p>CPLEX, SCIP, HiGHS and CBC are optional backends. Choose one to check the package and three small
+original TROPPO iMAT problems. Install missing packages only when requested; restart after installation.
+CPLEX requires an unrestricted license for Human-GEM. Full-model validation of the new solvers is pending.
+An unavailable solver cannot start a run, and the tool will never silently substitute another solver.</p>
 <h3>Altered reaction selection</h3>
 <p>The reporter-like pathway analysis starts from the reactions that differ between the groups. By default
 (<b>recommended</b>) these are reactions with a raw Fisher p &lt; 0.05, exactly as in the original tool. You can
@@ -1118,9 +1387,9 @@ analysis. Each run records which selection it used.</p>
 <li><b>Fisher</b>: for each reaction, whether it is active in more case than control samples (or fewer).
 Raw p-values and BH-adjusted p-values are both reported.</li>
 <li><b>Reporter-like pathways</b>: subsystems whose reactions together differ more than chance.</li>
-<li>All files are written under <code>{html.escape(str(RESULTS_ROOT))}</code>: one folder per run with
-<code>summary.txt</code>, <code>analysis_summary.tsv</code>, tables and plots. Uploaded files are copied into its
-<code>uploads/</code> folder; your original files are never changed.</li>
+<li>All files are written under <code>results/</code>: one folder per run with <code>summary.txt</code>,
+<code>analysis_summary.tsv</code>, tables and plots. Uploaded files are copied into
+<code>results/uploads/</code>; your original files are never changed.</li>
 </ul>
 <h3>Important notes</h3>
 <ul>

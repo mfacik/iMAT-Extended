@@ -6,6 +6,7 @@ from nicegui import ui
 # Petrol teal and burnt orange come from the tool's own matplotlib plots, so the
 # interface and the figures read as one system. Orange is reserved for the case group.
 PRIMARY = "#2F7181"
+CONTROL = "#2F7181"
 CASE = "#C4683D"
 
 CSS = r"""
@@ -33,6 +34,7 @@ CSS = r"""
   --ok-bg: #E4F2E7;
   --console-bg: #0F202A;
   --console-ink: #CFE2E8;
+  --console-dim: #6F8A96;
   --sans: "Inter", "Adwaita Sans", "Segoe UI Variable Text", "Segoe UI", -apple-system, "SF Pro Text",
           "Helvetica Neue", "Roboto", "Noto Sans", "DejaVu Sans", sans-serif;
   --mono: "JetBrains Mono", "Cascadia Mono", "Adwaita Mono", "Hack", "SF Mono", "Consolas",
@@ -103,6 +105,7 @@ a { color: var(--primary); }
 /* ---------- surfaces ---------- */
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 22px 24px; width: 100%; }
 .panel-tight { padding: 16px 18px; }
+.sunken { background: var(--sunken); border-radius: 8px; padding: 12px 14px; }
 .rule-top { border-top: 1px solid var(--rule); padding-top: 16px; }
 
 /* ---------- pathway stepper: steps drawn as metabolites joined by reaction arrows ---------- */
@@ -188,9 +191,12 @@ body.body--dark .q-btn.btn-primary { color: #0E171D !important; }
 .dropzone .q-uploader__spinner { color: var(--primary); }
 .dropzone .q-uploader__list { min-height: 0; padding: 0 8px 4px; }
 .dropzone .q-uploader__title { font-weight: 600; font-size: 14px; }
+.dropzone .q-uploader__subtitle { color: var(--muted); }
 .file-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px;
   background: var(--primary-tint); color: var(--primary-strong); font-size: 13px; font-weight: 560; max-width: 100%; }
 .file-chip span { overflow-wrap: anywhere; }
+.or-rule { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; width: 100%; }
+.or-rule::before, .or-rule::after { content: ""; flex: 1; height: 1px; background: var(--rule); }
 
 /* choice cards (solver) */
 .choice { border: 1.5px solid var(--rule); border-radius: 10px; padding: 14px 16px; cursor: pointer; width: 100%;
@@ -221,6 +227,7 @@ body.body--dark .q-btn.btn-primary { color: #0E171D !important; }
 .console { background: var(--console-bg) !important; color: var(--console-ink); font-family: var(--mono); font-size: 12.5px;
   line-height: 1.55; border-radius: 10px; padding: 12px 14px; height: 300px; width: 100%; border: 1px solid var(--rule); }
 .console, .console * { white-space: pre-wrap !important; overflow-wrap: anywhere; }
+.console .ts { color: var(--console-dim); margin-right: 10px; }
 
 /* ---------- tables ---------- */
 .data-table { width: 100%; border: 1px solid var(--rule); border-radius: 10px; box-shadow: none; background: var(--surface); }

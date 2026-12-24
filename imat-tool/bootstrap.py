@@ -21,10 +21,12 @@ import sys
 import venv
 from pathlib import Path
 
+# Compatibility with the pinned optlang/SymPy stack.
+os.environ["SYMPY_USE_CACHE"] = "no"
 
 ROOT = Path(__file__).resolve().parent
 ENVIRONMENT = ROOT / ".venv"
-PYTHON = ENVIRONMENT / "bin" / "python"
+PYTHON = ENVIRONMENT / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 REQUIREMENTS = ROOT / "requirements.txt"
 CONSTRAINTS = ROOT / "constraints.txt"
 DEFAULT_ENTRY = ROOT / "patient_specific_imat_run.py"
@@ -41,9 +43,11 @@ Install Python 3.10, then start the tool again:
   Ubuntu:          sudo add-apt-repository ppa:deadsnakes/ppa
                    sudo apt update && sudo apt install python3.10 python3.10-venv
   Debian:          install python3.10 from your release or use uv (below)
-  Any Linux:       uv python install 3.10   (uv: https://docs.astral.sh/uv/)
+  Any Linux/macOS: uv python install 3.10   (uv: https://docs.astral.sh/uv/)
                    pyenv install 3.10       (then: pyenv shell 3.10)
                    micromamba create -n py310 python=3.10
+  Windows:         install Python 3.10 from https://www.python.org/downloads/
+                   then run: py -3.10 imat_gui.py
 
 If Python 3.10 is installed somewhere unusual, start the tool with it directly:
   /path/to/python3.10 imat_gui.py
@@ -83,7 +87,7 @@ def missing_packages() -> list[str]:
     """Pinned packages that are absent or have another version.
 
     Every requirements.txt pin must be installed. A constraints.txt pin is only
-    checked when that package is installed (some are optional on some platforms).
+    checked when that package is installed (some, e.g. uvloop, are Linux/macOS only).
     """
     installed = installed_versions()
     missing = []
@@ -114,7 +118,11 @@ def _inside_environment() -> bool:
 
 def _restart(entry: Path) -> None:
     """Replace this process with <.venv python> <entry> <original arguments>."""
-    os.execv(str(PYTHON), [str(PYTHON), str(entry), *sys.argv[1:]])
+    args = [str(PYTHON), str(entry), *sys.argv[1:]]
+    if os.name == "nt":
+        # os.execv on Windows does not keep the console attached reliably.
+        raise SystemExit(subprocess.call(args))
+    os.execv(str(PYTHON), args)
 
 
 def _pip_install(*args: str) -> None:
@@ -141,9 +149,10 @@ def ensure_environment(entry: str | Path | None = None) -> None:
             print(f"First launch: creating a private Python environment in {ENVIRONMENT}", flush=True)
             print("This needs internet access once and takes a few minutes.", flush=True)
             try:
-                venv.EnvBuilder(with_pip=True, symlinks=True).create(ENVIRONMENT)
+                venv.EnvBuilder(with_pip=True, symlinks=(os.name != "nt")).create(ENVIRONMENT)
             except (OSError, subprocess.CalledProcessError) as exc:
-                hint = "\nOn Ubuntu/Debian install the venv module: sudo apt install python3.10-venv"
+                hint = ("\nOn Ubuntu/Debian install the venv module: sudo apt install python3.10-venv"
+                        if sys.platform.startswith("linux") else "")
                 shutil.rmtree(ENVIRONMENT, ignore_errors=True)
                 raise SystemExit(f"Could not create the Python environment: {exc}{hint}") from exc
         _restart(entry)
@@ -203,6 +212,15 @@ GLPK_NOTE = ("GLPK (free) is supported but very slow on the full Human-GEM model
 def choose_solver() -> str:
     """Prefer a working Gurobi license; otherwise ask for a file or use GLPK."""
     from imat_core import gurobi_status
+    from solver_support import OPTIONAL_SOLVERS, solver_status, install_command
+    requested = os.environ.get("IMAT_SOLVER", "").strip().upper()
+    if requested in OPTIONAL_SOLVERS:
+        state = solver_status(requested)
+        if not state.get("ready"):
+            raise RuntimeError(f"{state['title']}: {state['message']}")
+        return requested
+    if requested == "GLPK":
+        return "GLPK"
     print("Checking for a working Gurobi installation and license...", flush=True)
     if (gurobi_package_available() or license_hint_exists()) and install_gurobi_package():
         if gurobi_status(probe=True)["license_works"]:
@@ -210,7 +228,16 @@ def choose_solver() -> str:
             return "GUROBI"
     print(GLPK_NOTE, flush=True)
     while True:
-        answer = input("Enter your gurobi.lic file location, or type No to use GLPK: ").strip()
+        answer = input("Enter a gurobi.lic file, CPLEX, SCIP, HIGHS, CBC, or No for GLPK: ").strip()
+        if answer.upper() in OPTIONAL_SOLVERS:
+            key = answer.upper()
+            state = solver_status(key)
+            if state.get("ready"):
+                return key
+            print(f"{state['title']}: {state['message']}", flush=True)
+            if not state.get("package"):
+                print(install_command(key), flush=True)
+            continue
         if answer.casefold() in {"no", "n"}:
             print("Using GLPK. " + GLPK_NOTE, flush=True)
             return "GLPK"
@@ -222,6 +249,7 @@ def choose_solver() -> str:
             print(f"License file not found: {license_path}", flush=True)
             continue
         if install_gurobi_package() and gurobi_status(license_path, probe=True)["license_works"]:
+            os.environ["GRB_LICENSE_FILE"] = str(license_path)
             print("Gurobi is available and its license works.", flush=True)
             return "GUROBI"
         print("Gurobi could not start with that license. Check the file or type No.", flush=True)
