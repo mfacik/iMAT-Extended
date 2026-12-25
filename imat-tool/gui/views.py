@@ -264,6 +264,12 @@ def results_view(run_info: dict, *, show_header: bool = True, example: bool = Fa
         phase3_panel(run_info)
         from gui.science import panel as science_panel
         science_panel(run_info)
+        from gui.phase5 import panel as phase5_panel
+        phase5_panel(run_info)
+        from gui.phase67 import panel as phase67_panel
+        phase67_panel(run_info)
+        from gui.phase89 import panel as phase89_panel
+        phase89_panel(run_info)
 
         _tables(tables, control, case, target)
 

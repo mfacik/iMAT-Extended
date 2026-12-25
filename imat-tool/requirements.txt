@@ -7,3 +7,5 @@ cobamp==0.2.1
 troppo==0.0.7
 swiglpk==5.0.13
 nicegui==3.12.1
+
+highspy==1.16.1

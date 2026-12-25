@@ -44,8 +44,12 @@ def row(p,coeff,lower=-np.inf,upper=np.inf):
     vec=sparse.csr_matrix(np.asarray(coeff,float).reshape(1,-1))
     return replace(p,A=sparse.vstack([p.A,vec],format="csr"),row_lb=np.r_[p.row_lb,lower],row_ub=np.r_[p.row_ub,upper])
 
-def solve(p,solver,seconds=60):
+def solve(p,solver,seconds=60,*,strict_mip=False):
     solver=solver.upper()
+    if solver=="CPLEX":
+        from science_solver_recovery import cplex_solve
+        x,status,message=cplex_solve(p,seconds)
+        return x,status
     if solver=="SCIPY_TEST":
         # Modern SciPy MILP is used only by isolated development tests.
         from scipy.optimize import milp, Bounds, LinearConstraint
@@ -84,10 +88,17 @@ def solve(p,solver,seconds=60):
         except (ValueError,AttributeError,NotImplementedError):pass
         try:model.configuration.tolerances.feasibility=1e-8
         except (ValueError,AttributeError,NotImplementedError):pass
+        if solver=="GLPK" and strict_mip:
+            # Big-M rows amplify GLPK's default integer tolerance (1e-5).
+            # Tighten the engine, never the independent original-row validator.
+            tolerances=model.configuration.tolerances
+            tolerances.feasibility=1e-9
+            tolerances.integrality=1e-12
         if solver=="GUROBI":
             model.problem.Params.MIPGap=0.
             model.problem.Params.MIPGapAbs=0.
-            model.problem.Params.Threads=1
+            from science_solver_recovery import thread_count
+            model.problem.Params.Threads=thread_count()
         elif solver=="CPLEX":
             model.problem.parameters.mip.tolerances.mipgap.set(0.)
             model.problem.parameters.mip.tolerances.absmipgap.set(0.)
@@ -166,6 +177,8 @@ def load_inputs(req):
     return run,m,values,low,high,float(hit.iloc[0].imat_objective)
 
 def execute(req,output):
+    from science_solver_recovery import report,report_progress
+    report("Loading verified original TROPPO replay inputs")
     from troppo.methods.reconstruction.imat import IMAT
     run,m,values,low,high,recorded=load_inputs(req)
     solver=req["solver"].upper()
@@ -176,8 +189,11 @@ def execute(req,output):
             "source_model_sha256":m.sha,"source_files":run.source_files,
             "recorded_low":low,"recorded_high":high,"recorded_epsilon":1.}
     if mode=="alternatives":
+        report("Constructing identical sparse TROPPO MILP for alternatives")
         p,_=construct(IMAT.generate_imat_problem,m.S,m.lb,m.ub,values,low,high,1.)
+        report_progress("Alternative assignments",0,req["count"])
         def update(masks,scores,stop):
+            report_progress(f"Verified indicator assignments · {stop}",len(scores),req["count"])
             freq=np.mean(masks,axis=0) if masks else np.zeros(len(m.reactions))
             table=pd.DataFrame({"reaction_id":m.reactions,"unique_mask_activity_frequency":freq})
             vectors=pd.DataFrame(np.array(masks).T if masks else np.zeros((len(m.reactions),0)),columns=[f"mask_{i+1}" for i in range(len(masks))])
@@ -190,8 +206,10 @@ def execute(req,output):
     elif mode in ("threshold","sensitivity"):
         scenarios=req["scenarios"]
         if not isinstance(scenarios,list) or not 1<=len(scenarios)<=12:raise ValueError("Provide 1–12 explicit threshold scenarios.")
+        report_progress("Threshold scenarios",0,len(scenarios))
         rows=[];vectors={};baseline=run.matrix[req["sample"]].reindex(m.reactions).to_numpy()==1
         for i,t in enumerate(scenarios,1):
+            report(f"Constructing threshold scenario {i}/{len(scenarios)}")
             l,h,e=map(float,(t["low"],t["high"],t["epsilon"]))
             p,counts=construct(IMAT.generate_imat_problem,m.S,m.lb,m.ub,values,l,h,e)
             x,status=solve(p,solver,seconds)
@@ -206,6 +224,7 @@ def execute(req,output):
             rows.append({"scenario":i,"low":l,"high":h,"epsilon":e,"status":status,"objective":objective,"active_reactions":n,"jaccard_to_recorded_mask":jaccard,**counts})
             df=pd.DataFrame(vectors,index=m.reactions).rename_axis("reaction_id").reset_index()
             save_result(output,{"threshold_scenarios":pd.DataFrame(rows),"scenario_masks":df},{**common,"requested":len(scenarios),"completed":len(rows),"stop_reason":"running","caution":"Selected-sample experimental reruns only. Objective scores between different thresholds are not directly comparable. Original run and checkpoints are unchanged."})
+            report_progress("Threshold scenarios processed",len(rows),len(scenarios))
         path=output/"result.json";stored=json.loads(path.read_text());stored["stop_reason"]="completed";save_result(output,{},stored)
     else:raise ValueError("Unknown experiment.")
 

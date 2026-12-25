@@ -33,7 +33,10 @@ def folder(run,mode):
     if not re.fullmatch(r"[a-z_]+",mode):raise ValueError("Invalid scientific operation.")
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     p=RESULTS/"scientific_extension"/run.kind/run.name/(mode+"_"+stamp+"_"+uuid4().hex[:8])
-    p.mkdir(parents=True,exist_ok=False);return p
+    p.mkdir(parents=True,exist_ok=False)
+    from science_progress import bind_current
+    bind_current(p)
+    return p
 
 def write(output,run,mode,frames,meta):
     from science_milp import save_result
@@ -45,7 +48,10 @@ def write(output,run,mode,frames,meta):
 def milp_worker(output,request,timeout):
     if not 30<=int(timeout)<=7200:raise ValueError("Wall-clock limit must be 30–7200 seconds.")
     req=output/"request.json";req.write_text(json.dumps(request,indent=2),encoding="utf-8")
-    env=dict(os.environ,SYMPY_USE_CACHE="no",IMAT_SOLVER_THREADS="1",OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",MKL_NUM_THREADS="1")
+    from science_solver_recovery import thread_count,report
+    threads=thread_count(request.get("solver_threads",1))
+    report(f"Starting isolated MILP worker; requested solver threads={threads}")
+    env=dict(os.environ,PYTHONUNBUFFERED="1",SYMPY_USE_CACHE="no",IMAT_SOLVER_THREADS=str(threads),OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",MKL_NUM_THREADS="1")
     worker=Path(__file__).resolve().with_name("science_milp.py")
     with (output/"worker.log").open("w",encoding="utf-8") as log:
         try:
@@ -58,6 +64,8 @@ def milp_worker(output,request,timeout):
         meta=json.loads(result.read_text(encoding="utf-8"))
     else:meta={"mode":request["mode"],"sample":request["sample"],"solver":request["solver"],"completed":0}
     meta["worker_status"]=status
+    meta["requested_solver_threads"]=threads
+    meta["worker_exit_code"]=finished.returncode if status!="wall_clock_limit" else None
     if status!="completed":
         meta["caution"]=str(meta.get("caution",""))+" Worker stopped; only previously written verified results are available. See local worker.log."
     from science_milp import save_result
@@ -68,6 +76,6 @@ def archive(output):
     path=output/"scientific_results.zip"
     with zipfile.ZipFile(path,"w",zipfile.ZIP_DEFLATED) as z:
         for p in sorted(output.iterdir()):
-            if p.is_file() and p.name not in ("scientific_results.zip","worker.log","request.json") and p.suffix in (".tsv",".json",".xml",".pdf",".html"):
+            if p.is_file() and p.name not in ("scientific_results.zip","worker.log","request.json","operation_error.json") and p.suffix in (".tsv",".json",".xml",".pdf",".html"):
                 z.write(p,p.name)
     return path

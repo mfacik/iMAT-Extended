@@ -1616,6 +1616,8 @@ def _continue_from(entry: dict) -> None:
 def help_page() -> None:
     with frame("help"):
         page_heading(tr("Help"), "What the tool does, what it needs, and how to read the results.")
+        from gui.phase89 import release_panel
+        release_panel()
         with ui.element("div").classes("panel help"):
             ui.html("""
 <h3 style="margin-top:0">What the tool does</h3>

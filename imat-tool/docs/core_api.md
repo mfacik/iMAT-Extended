@@ -18,8 +18,8 @@ class InputError(ValueError): ...             # user-fixable input problem, mess
 ```
 Stages passed to `progress`: `"prepare"`, `"score"`, `"imat"`, `"statistics"`,
 `"plots"`, `"zeroing"`. For `"imat"`, done/total = samples solved / samples.
-Worker lines `"<sample>: TROPPO iMAT n/N (source)"` are parsed into progress calls
-(aggregate across both workers). All worker output is forwarded to `ctx.log`.
+Worker output is forwarded to `ctx.log`; persistent workers acknowledge a task
+after writing its shard, and the parent increments progress once per acknowledgment.
 On cancel: terminate worker processes, keep checkpoints, raise `Cancelled`.
 
 ## Functions
@@ -68,8 +68,9 @@ and, from `run_info.json`, `"step2"`, `"metadata_path"`, `"targets_path"`, `"bas
 - iMAT workers die with their parent: Linux `PR_SET_PDEATHSIG(SIGTERM)` (fires when the
   thread that started them exits), plus an `atexit` hook (and a SIGTERM handler when the
   core runs in the main thread) that terminates every active worker.
-- `workers`: 1 or 2 worker processes; `None` = env `IMAT_WORKERS`, else 2 when at least
-  ~12 GB RAM is known to be available (Linux `/proc/meminfo` MemAvailable), otherwise 1.
+- `workers`: positive maximum concurrency or `None` for env `IMAT_WORKERS`/adaptive.
+  Actual peak and solver thread budget are recorded in run_info.json. Admission uses
+  CPU/RAM headroom and estimated worker growth; not a hard resource limit.
 
 ## Checkpoint reuse
 For each sample the solver looks for a checkpoint whose input fingerprint (reaction
@@ -108,5 +109,5 @@ column may stay in fisher_all_reactions.tsv for transparency. Record the chosen
 filter in analysis_summary.tsv and the reporter manifest.
 
 ## Workers
-`workers=None` -> env IMAT_WORKERS -> auto (2 if MemAvailable >= 12 GB else 1).
+`workers=None` -> env IMAT_WORKERS -> adaptive CPU/RAM admission.
 Each worker loads Human-GEM (~4-5 GB peak with Gurobi). Splitting never changes results.

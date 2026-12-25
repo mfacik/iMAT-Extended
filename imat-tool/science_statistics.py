@@ -127,6 +127,8 @@ def permutation(run,features,*,min_size=2,max_size=None,permutations=1000,seed=2
     if not 100<=int(permutations)<=10000:raise ValueError("Permutations must be 100–10,000.")
     if not 2<=int(min_size)<=500:raise ValueError("Minimum feature size must be 2–500.")
     if max_size is not None and max_size<min_size:raise ValueError("Maximum feature size must be >= minimum.")
+    from science_solver_recovery import report,report_progress
+    report("Building feature matrix and checking permutation scope")
     labels,sizes,mat=feature_matrix(run,features,min_size,max_size)
     obs=mat[:,run.case_mask].mean(axis=1)-mat[:,run.control_mask].mean(axis=1)
     total=mat.sum(axis=1)
@@ -140,6 +142,8 @@ def permutation(run,features,*,min_size=2,max_size=None,permutations=1000,seed=2
     # For large feature sets, avoid matrix-sized allocation per permutation.
     from itertools import islice
     chunk_size=max(1,min(64,2_000_000//len(labels)))
+    done=0
+    report_progress("Sample-label allocations",done,reps)
     while True:
         chunk=list(islice(iterator,chunk_size))
         if not chunk:break
@@ -148,6 +152,8 @@ def permutation(run,features,*,min_size=2,max_size=None,permutations=1000,seed=2
         sums=mat@counts
         effects=sums/ncase-(total[:,None]-sums)/ncontrol
         exceed+=(np.abs(effects)>=np.abs(obs[:,None])-1e-12).sum(axis=1)
+        done+=len(chunk)
+        report_progress("Sample-label allocations processed",done,reps)
     p=exceed/reps if exact else (exceed+1)/(reps+1)
     result=pd.DataFrame({"feature":labels,"reaction_count":sizes,"case_minus_control_mean_activity":obs,
                          "p_value":p,"p_bh":bh(p),"null_draws":reps,"method":"exact_label" if exact else "monte_carlo_label",

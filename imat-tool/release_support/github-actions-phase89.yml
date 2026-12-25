@@ -1,0 +1,40 @@
+# Copy this template to REPOSITORY_ROOT/.github/workflows/imat-extended-release-checks.yml.
+# Keep upstream workflows; this is an additional workflow, not a replacement.
+name: iMAT-Extended cross-platform regression
+on:
+  push:
+    branches: [main]
+    paths: ['imat-tool/**', '.github/workflows/imat-extended-release-checks.yml']
+  pull_request:
+    paths: ['imat-tool/**', '.github/workflows/imat-extended-release-checks.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: imat-tool
+    env:
+      SYMPY_USE_CACHE: 'no'
+      IMAT_SOLVER_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install original pinned stack (no commercial solver licenses)
+        run: python -m pip install -r requirements.txt -c constraints.txt
+      - name: Verify model hash
+        run: python -c "from phase9_release import inventory; assert inventory()['model_verified']"
+      - name: Advanced module regression
+        run: python -m unittest discover -s tests -p "test_phase*.py"
+      - name: Scientific modules regression
+        run: python -m unittest discover -s tests -p "test_science*.py"
+      - name: Resource manager regression
+        run: python -m unittest discover -s tests -p test_live_resources.py

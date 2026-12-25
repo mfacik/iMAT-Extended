@@ -186,15 +186,10 @@ def lp(model,lb,ub,*,objective=None,direction="max",extra_S=None,extra_ub=None,A
         lb=np.r_[lb,np.asarray(extra_ub[0],dtype=float)];ub=np.r_[ub,np.asarray(extra_ub[1],dtype=float)]
     c=np.zeros(S.shape[1]) if objective is None else np.asarray(objective,dtype=float)
     if c.shape!=(S.shape[1],) or direction not in ("max","min"):raise ValueError("Invalid LP objective.")
-    raw=linprog(-c if direction=="max" else c,A_eq=S,b_eq=np.zeros(S.shape[0]),bounds=list(zip(lb,ub)),
-                A_ub=A_ub,b_ub=b_ub,method="highs",options={"time_limit":float(seconds)})
-    status={0:"optimal",1:"limit",2:"infeasible",3:"unbounded",4:"numerical_error"}.get(raw.status,"unknown")
-    if status!="optimal":return {"status":status,"value":None,"x":None}
-    x=np.asarray(raw.x,float)
-    error=float(np.max(np.abs(S@x))) if S.shape[0] else 0
-    if not np.isfinite(x).all() or error>1e-6 or (x<lb-1e-6).any() or (x>ub+1e-6).any() or (A_ub is not None and (A_ub@x-np.asarray(b_ub)>1e-6).any()):
-        return {"status":"verification_failed","value":None,"x":None}
-    return {"status":"optimal","value":float(c@x),"x":x[:original],"residual":error}
+    from science_solver_recovery import robust_lp
+    result=robust_lp(S,lb,ub,c,direction,A_ub,b_ub,seconds,scipy_solver=linprog)
+    if result["x"] is not None:result["x"]=result["x"][:original]
+    return result
 
 def react_obj(model,reaction):
     if reaction not in model.rxindex:raise ValueError("Unknown reaction ID: "+str(reaction))
@@ -218,6 +213,8 @@ def fva(model,lb,ub,reactions,*,objective=None,fraction=1.,seconds=15,total_seco
         if opt["status"]!="optimal" or opt["value"] < -1e-6:raise ValueError("FVA objective must have a proven nonnegative maximum.")
         optimum=opt["value"];A=sparse.csr_matrix(-c.reshape(1,-1));b=[-max(0,optimum)*fraction]
     rows=[];start=time.monotonic()
+    from science_solver_recovery import report_progress
+    report_progress("FVA reaction pairs",0,len(ids))
     for rid in ids:
         if time.monotonic()-start>=total_seconds:break
         c=react_obj(model,rid)
@@ -225,6 +222,7 @@ def fva(model,lb,ub,reactions,*,objective=None,fraction=1.,seconds=15,total_seco
         hi=lp(model,lb,ub,objective=c,direction="max",A_ub=A,b_ub=b,seconds=seconds)
         blocked=bool(max(abs(lo["value"]),abs(hi["value"]))<=1e-6) if lo["status"]==hi["status"]=="optimal" else None
         rows.append({"reaction_id":rid,"minimum":lo["value"],"maximum":hi["value"],"min_status":lo["status"],"max_status":hi["status"],"blocked_under_constraints":blocked})
+        report_progress("FVA reaction pairs processed",len(rows),len(ids))
     return pd.DataFrame(rows),{"requested":len(ids),"tested":len(rows),"objective":objective,"optimum":optimum,
                                 "fraction":fraction if objective else None,"complete":len(rows)==len(ids),"flux_zero_tolerance":1e-6}
 
@@ -277,7 +275,7 @@ def structural_qc(model,lb,ub,seconds=30):
         "mass_unknown":int(df.mass_status.eq("unknown").sum()) if not df.empty else 0,
         "charge_imbalanced":int(df.charge_status.eq("imbalanced").sum()) if not df.empty else 0,
         "charge_unknown":int(df.charge_status.eq("unknown").sum()) if not df.empty else 0,
-        "structural_dead_ends":len(dead),"feasibility":feasibility["status"],
+        "structural_dead_ends":len(dead),"feasibility":feasibility["status"],"feasibility_diagnostics":{k:v for k,v in feasibility.items() if k!="x"},
         "caution":"Not full MEMOTE. Structural dead ends are candidate topological gaps, not proof of flux blockage; use FVA for tested reactions. Unknown formulas/charges are not counted as balanced."}
 
 def metabolic_tasks(model,lb,ub,tasks,seconds=20):
@@ -285,6 +283,8 @@ def metabolic_tasks(model,lb,ub,tasks,seconds=20):
     rows=[];seen=set();rx=model.rxindex;mi=model.metindex
     base=lp(model,lb,ub,seconds=seconds)
     if base["status"]!="optimal":raise ValueError("Base draft is not verified feasible: "+base["status"])
+    from science_solver_recovery import report_progress
+    report_progress("Metabolic tasks",0,len(tasks))
     for t in tasks:
         name=str(t.get("id") or "").strip()
         if not name or name in seen:raise ValueError("Unique task IDs required.")
@@ -316,7 +316,8 @@ def metabolic_tasks(model,lb,ub,tasks,seconds=20):
         else:s=lp(model,lo,hi,seconds=seconds)
         rows.append({"task":name,"description":str(t.get("description","")),"status":"PASS" if s["status"]=="optimal" else "FAIL" if s["status"] in ("infeasible_bounds","infeasible") else "UNDETERMINED",
                      "solver_status":s["status"],"definition":json.dumps(t,ensure_ascii=False)})
-    return pd.DataFrame(rows),{"tasks":len(rows),"scope":"Task-local feasibility; not a complete curated Human-GEM/RAVEN task suite. Bounds never widen. Added demand sinks are local to the task, not saved to model."}
+        report_progress("Metabolic tasks processed",len(rows),len(tasks))
+    return pd.DataFrame(rows),{"tasks":len(rows),"task_status_counts":{k:sum(r["status"]==k for r in rows) for k in ("PASS","FAIL","UNDETERMINED")},"scope":"Task-local feasibility; not a complete curated Human-GEM/RAVEN task suite. Bounds never widen. Added demand sinks are local to the task, not saved to model."}
 
 def knockout(model,lb,ub,objective,*,genes=(),reactions=(),direction="max",seconds=30):
     ids=set(reactions);known=set(model.genes)
