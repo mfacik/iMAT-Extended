@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from nicegui import run,ui
-from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions
+from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions,module_selector
 from gui.jobs import JOBS
 from gui.phase3 import language,mini_table
 from phase3_analysis import load_run
@@ -45,23 +45,26 @@ def run_biology(r,req):
         status=worker({"engine":"phase6","wall_seconds":int(req.pop("wall_seconds"))},{**req,"run_path":str(r.root)},p)
         (p/"execution_status.json").write_text(json.dumps(status,indent=2),encoding="utf-8")
         return p,archive(p),status
-def phase6(r):
+def phase6(r, fixed_mode=None):
     ui.label(language("Evidence layers are kept separate from original iMAT scores.","Kanıt katmanları özgün iMAT skorlarından ayrı tutulur.")).classes("t-small")
     if r.solver.upper()=="MOCK":ui.label("MOCK results cannot support scientific analysis.");return
     model=text_input("Verified SBML path",value=model_default(r)).classes("w-full")
-    ref=checkbox("Allow reference-only model for legacy run")
-    mode=select(LABELS,value="gpr",label="Analysis").classes("w-full")
-    guidance(mode)
+    with ui.expansion(language("Legacy model settings","Eski model ayarları"),value=False).classes("w-full"):
+        ref=checkbox("Allow reference-only model for legacy run")
+    mode=module_selector(LABELS,default="gpr",label="Analysis",fixed_mode=fixed_mode)
+    if fixed_mode is None: guidance(mode)
     path=text_input("Local CSV/TSV or H5AD input path").classes("w-full")
-    schema=ui.label(COLUMNS["gpr"]).classes("t-small")
-    cfg=JsonOptions("Analysis options",json.dumps(CONFIG["gpr"],indent=2))
+    schema=ui.label("Required columns / data: "+COLUMNS[mode.value]).classes("t-small whitespace-normal")
+    cfg=JsonOptions("Analysis options",json.dumps(CONFIG[mode.value],indent=2))
     def update():
-        cfg.value=json.dumps(CONFIG[mode.value],indent=2);schema.set_text(COLUMNS[mode.value])
+        cfg.value=json.dumps(CONFIG[mode.value],indent=2);schema.set_text("Required columns / data: "+COLUMNS[mode.value])
     mode.on_value_change(lambda _:update())
-    with ui.expansion("Database sources / local versioned annotations").classes("w-full"):
-        ui.label("Download authorized exports independently; normalize to model_id, source, accession, version. No automatic upload or network request.")
-        for name,url in SOURCES.items():ui.link(name,url,new_tab=True)
-    wall=number("Hard worker wall-clock limit (seconds)",value=1800,min=30,max=7200)
+    if fixed_mode is None or fixed_mode=="annotations":
+        with ui.expansion("Database sources / local versioned annotations").classes("w-full"):
+            ui.label("Download authorized exports independently; normalize to model_id, source, accession, version. No automatic upload or network request.")
+            for name,url in SOURCES.items():ui.link(name,url,new_tab=True)
+    with ui.expansion(language("Advanced computational settings","İleri hesaplama ayarları"),value=False).classes("w-full"):
+        wall=number("Hard worker wall-clock limit (seconds)",value=1800,min=30,max=7200)
     result=ui.column().classes("w-full gap-2")
     async def go():
         button.disable();result.clear()
@@ -133,7 +136,17 @@ def phase7(r):
     if r.solver.upper()=="MOCK":ui.label("MOCK results cannot support scientific workflows.");return
     ui.label("Build independent scientific jobs on this completed run. Original data and model remain unchanged. Grid sweeps are descriptive; no automatic scientific objective selection.").classes("t-small")
     model=text_input("Verified SBML path",value=model_default(r)).classes("w-full")
-    plan=textarea("Workflow plan (JSON)",value=json.dumps({"name":"Scientific workflow","jobs":[],"continue_on_error":False},indent=2)).classes("w-full")
+    plan_summary=ui.label("No jobs added yet.").classes("t-small whitespace-normal")
+    with ui.expansion("Advanced workflow plan (JSON)",value=False).classes("w-full"):
+        plan=textarea("Workflow plan (JSON)",value=json.dumps({"name":"Scientific workflow","jobs":[],"continue_on_error":False},indent=2)).classes("w-full")
+    def describe_plan(_=None):
+        try:
+            p=obj(plan.value)
+            jobs=p["jobs"]
+            plan_summary.set_text(f"{len(jobs)} job definitions · "+", ".join(str(j.get("name","Unnamed")) for j in jobs) if jobs else "No jobs added yet.")
+        except (ValueError,KeyError,TypeError,AttributeError):
+            plan_summary.set_text("Invalid or incomplete workflow JSON; review before starting.")
+    plan.on_value_change(describe_plan)
     with ui.expansion("Add job / parameter grid",value=True).classes("w-full"):
         name=text_input("Unique job ID",value="experiment_1")
         engine=select(list(MODES),value="phase5",label="Engine")

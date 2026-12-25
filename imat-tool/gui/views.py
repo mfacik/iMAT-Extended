@@ -259,17 +259,9 @@ def results_view(run_info: dict, *, show_header: bool = True, example: bool = Fa
         elif not target:
             note("info", "No plots were found in this run's figures folder.")
 
-        # Phase 3 is lazy and read-only; original plots/tables remain available.
-        from gui.phase3 import panel as phase3_panel
-        phase3_panel(run_info)
-        from gui.science import panel as science_panel
-        science_panel(run_info)
-        from gui.phase5 import panel as phase5_panel
-        phase5_panel(run_info)
-        from gui.phase67 import panel as phase67_panel
-        phase67_panel(run_info)
-        from gui.phase89 import panel as phase89_panel
-        phase89_panel(run_info)
+        # The original plots/tables and core iMAT results remain unchanged.
+        from gui.research_workspace import panel as research_panel
+        research_panel(run_info)
 
         _tables(tables, control, case, target)
 

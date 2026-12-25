@@ -14,6 +14,7 @@ from gui.backend import (DEMO_EXPRESSION, DEMO_METADATA, DEMO_TARGETS, EXAMPLES_
                          IS_FAKE, RESULTS_ROOT, core, install_gurobi, mock_allowed, probe_gurobi)
 from gui.jobs import JOBS, SESSION, Job, Session
 from gui.views import note, tag
+from gui.example_benchmark import show_benchmark, is_benchmark_run
 
 from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS, install_command, install_solver_package, solver_status
 from cplex_setup import configure_cplex, studio_candidates, last_setup_result
@@ -1492,8 +1493,9 @@ def _no_significant_pathways(runs: list[dict]) -> bool:
 @ui.page("/examples")
 async def examples() -> None:
     with frame("examples"):
-        page_heading(tr("Example results"), "A finished analysis of the bundled demo cohort, so you can see what the "
-                     "tool produces before running your own data.")
+        page_heading(tr("Example results"), "Explore recorded real-data benchmarks and the bundled synthetic demo.")
+        await show_benchmark(EXAMPLES_ROOT, core, _run_url)
+        ui.label("Synthetic demo").classes("t-h2 q-mt-md")
         note("info", html.escape(EXAMPLE_LABEL) + ". These are not biological or clinical findings.",
              title="Synthetic data")
         try:
@@ -1526,7 +1528,10 @@ async def run_page(path: str = "", example: int = 0) -> None:
             note("error", "This run folder does not exist or is outside the results folders.",
                  title="Run not found")
             return
-        if example:
+        real_example = is_benchmark_run(target, EXAMPLES_ROOT)
+        if real_example:
+            note("info", "Real expression data (GSE132903, 10 control / 10 AD); exploratory model-based analysis, not clinical validation.", title="Alzheimer research example")
+        elif example:
             note("info", html.escape(EXAMPLE_LABEL) + ".", title="Synthetic data")
         try:
             entry = await run.io_bound(core.load_run, target)
@@ -1536,7 +1541,7 @@ async def run_page(path: str = "", example: int = 0) -> None:
         if JOBS.busy and entry.get("status") == "running":
             note("info", "This run is still in progress. Follow it under New analysis.")
         with ui.element("div").classes("panel"):
-            views.results_view(entry, example=bool(example) and _no_significant_pathways([entry]))
+            views.results_view(entry, example=bool(example) and not real_example and _no_significant_pathways([entry]))
         if not example and _can_continue(entry):
             with ui.element("div").classes("panel"):
                 with ui.row().classes("items-center justify-between w-full gap-4 flex-wrap"):
@@ -1546,7 +1551,7 @@ async def run_page(path: str = "", example: int = 0) -> None:
                                  "The current wizard inputs are replaced.").classes("t-body")
                     ui.button("Use this run for a target list", on_click=lambda: _continue_from(entry)) \
                         .props("unelevated icon-right=arrow_forward").classes("btn-primary")
-        if example and _no_significant_pathways([entry]):
+        if example and not real_example and _no_significant_pathways([entry]):
             await views.illustrative_panel()
 
 

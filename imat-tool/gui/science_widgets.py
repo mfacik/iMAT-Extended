@@ -4,6 +4,11 @@ import copy,json,math
 from nicegui import ui,run
 from science_progress import Tracker,tracked
 HELP={
+ "one ID per line":"Enter exact identifiers, one per line. Empty means no selection unless the method requires a list.",
+ "Maximum distinct":"Upper bound on distinct indicator assignments; finding fewer can be a valid outcome.",
+ "Minimum positive":"Positive flux or demand requirement in the model's units; not a measured metabolite abundance.",
+ "Input path":"Use the local prepared evidence file matching this module's displayed columns; not the original raw instrument file.",
+
  "SBML":"Use the exact verified Human-GEM source recorded by the original analysis; never a different draft.",
  "Sample":"Reference template keeps original bounds. A sample closes its inactive recorded reactions; that draft may be infeasible.",
  "Model scope":"Reference template is the safest first check. Choose a verified sample for personalized bounds.",
@@ -65,6 +70,8 @@ HELP={
 }
 def help_for(label):
     text=str(label or "")
+    if text.casefold() in {"low","high"}:
+        return "Expression cutoff in recorded input units (or rank units for rank fusion); low must be less than high."
     for key,value in HELP.items():
         if key.casefold() in text.casefold():return value
     return "Use the documented parameter for this operation. Begin with the displayed default; review the result status and methods."
@@ -84,6 +91,17 @@ def number(label=None,**kwargs):return _field(ui.number,label,**kwargs)
 def text_input(label=None,**kwargs):return _field(ui.input,label,**kwargs)
 def textarea(label=None,**kwargs):return _field(ui.textarea,label,**kwargs)
 def select(options,*,label=None,**kwargs):return _field(ui.select,label,options,**kwargs)
+def module_selector(options, *, default, label, fixed_mode=None):
+    """A fixed-mode workspace already displays its method name in navigation.
+    Retain an actual select value for all existing dispatch callbacks."""
+    if fixed_mode is None:
+        return select(options, value=default, label=label).classes("w-full")
+    if fixed_mode not in options:
+        raise ValueError("Unsupported module: " + str(fixed_mode))
+    widget = ui.select({fixed_mode: options[fixed_mode]}, value=fixed_mode)
+    widget.set_visibility(False)
+    return widget
+
 def checkbox(text,**kwargs):
     with ui.column().classes("w-full min-w-0 gap-1"):
         w=ui.checkbox(text,**kwargs).classes("w-full")
@@ -202,19 +220,35 @@ class JsonOptions:
         with self.form:
             for k,v in data.items():
                 label=k.replace("_"," ").capitalize()
-                if isinstance(v,bool):w=checkbox(label,value=v)
+                kind="original"
+                if k=="scope" and v in ("toy","recorded"):
+                    w=select({"toy":"Toy — small solver check","recorded":"Recorded — replay original MILP"},label=label,value=v)
+                elif k=="solvers" and isinstance(v,list) and all(isinstance(x,str) for x in v):
+                    # Preserve unknown/custom values so applying JSON is lossless.
+                    available=list(dict.fromkeys(["GLPK","SCIP","HIGHS","CBC","GUROBI","CPLEX",*v]))
+                    w=select(available,label=label,value=v,multiple=True).props("use-chips")
+                    kind="list"
+                elif k in {"reactions","genes","samples","ids"} and isinstance(v,list) and all(isinstance(x,str) and x.strip()==x and "\n" not in x and x for x in v):
+                    w=textarea(label+" (one ID per line)",value="\n".join(v))
+                    kind="lines"
+                elif isinstance(v,bool):w=checkbox(label,value=v)
                 elif isinstance(v,int):w=number(label,value=v,step=1)
                 elif isinstance(v,float):w=number(label,value=v)
                 elif isinstance(v,str):w=text_input(label,value=v)
+                elif k=="profile" and isinstance(v,dict):
+                    with ui.expansion("Environment profile (advanced JSON)",value=False).classes("w-full"):
+                        w=textarea(label+" (structured value)",value=json.dumps(v,indent=2))
                 else:w=textarea(label+" (structured value)",value=json.dumps(v,indent=2))
-                self.fields[k]=(w,v)
+                self.fields[k]=(w,v,kind)
                 w.on_value_change(lambda _:self.sync())
     def sync(self):
         try:
             data={}
-            for k,(w,old) in self.fields.items():
+            for k,(w,old,kind) in self.fields.items():
                 v=w.value
-                if isinstance(old,bool):data[k]=bool(v)
+                if kind=="list":data[k]=list(v or [])
+                elif kind=="lines":data[k]=[x.strip() for x in str(v or "").splitlines() if x.strip()]
+                elif isinstance(old,bool):data[k]=bool(v)
                 elif isinstance(old,int):
                     if int(v)!=v:raise ValueError("Integer required")
                     data[k]=int(v)
@@ -233,7 +267,7 @@ class TaskBuilder:
         heading("Metabolic task definitions")
         ui.label("Choose existing tasks, add a reaction flux or metabolite demand, or use advanced JSON for multiple requirements / task-local bounds.").classes("text-sm w-full whitespace-normal")
         self.list=ui.column().classes("w-full gap-1")
-        with ui.expansion("Add custom task",value=True).classes("w-full"):
+        with ui.expansion("Add custom task",value=False).classes("w-full"):
             self.ident=text_input("Task ID",value="")
             self.desc=text_input("Description",value="")
             self.kind=select(["Reaction flux","Metabolite demand"],label="Task type",value="Reaction flux")

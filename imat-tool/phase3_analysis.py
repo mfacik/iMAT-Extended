@@ -185,7 +185,10 @@ def load_run(entry):
     if subsystem is not None: subsystem=subsystem.drop_duplicates(subset=["reaction_id","SUBSYSTEM"])
     elif subsystem is None: warnings.append("Recorded reaction-to-subsystem mapping is unavailable.")
     if solver.upper()=="MOCK": warnings.append("MOCK solver output is simulated; not scientific evidence.")
-    if "example_results" in root.parts: warnings.append("Bundled synthetic example; not biological evidence.")
+    if root.parent.parent.name == "alzheimer_benchmark" and (root.parent.parent / "benchmark_manifest.json").is_file():
+        warnings.append("Real-data Alzheimer pilot; exploratory model-based evidence, not clinical validation.")
+    elif "example_results" in root.parts:
+        warnings.append("Bundled synthetic example; not biological evidence.")
     if reporter is not None and not reporter.reporter_p_corrected.notna().any():
         warnings.append("No pathway has a defined reporter-like corrected p-value.")
     model=info.get("model_sha256")

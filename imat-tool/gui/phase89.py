@@ -3,7 +3,7 @@ from __future__ import annotations
 import json,sys,zipfile
 from pathlib import Path
 from nicegui import run,ui
-from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions
+from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions,module_selector
 import pandas as pd
 from gui.jobs import JOBS
 from gui.phase3 import language,mini_table
@@ -47,18 +47,23 @@ def show_table(path):
         d=pd.read_csv(path,sep="\t",nrows=50,dtype=str,keep_default_na=False)
         mini_table(d.iloc[:,:16].to_dict("records"))
     except pd.errors.EmptyDataError:ui.label("No data.")
-def dashboard(r):
+def dashboard(r, fixed_mode=None):
     if r.solver.upper()=="MOCK":ui.label("MOCK analyses cannot be scientifically validated.");return
     info=r.info.get("model") or {}
     model=text_input("Verified local SBML path",value=str((info.get("path") if isinstance(info,dict) else None) or DEFAULT_MODEL)).classes("w-full")
     sample=select({"":"Reference template",**{str(s):str(s) for s in r.matrix.columns}},value="",label="Recorded sample / model scope",with_input=True).classes("w-full")
-    reference=checkbox("Allow verified reference-only model for legacy run")
-    mode=select(MODES,value="solver_benchmark",label="Validation mode").classes("w-full")
-    guidance(mode)
-    config=JsonOptions("Options",json.dumps(OPTIONS["solver_benchmark"],indent=2))
+    with ui.expansion(language("Legacy model settings","Eski model ayarları"),value=False).classes("w-full"):
+        reference=checkbox("Allow verified reference-only model for legacy run")
+    mode=module_selector(MODES,default="solver_benchmark",label="Validation mode",fixed_mode=fixed_mode)
+    if fixed_mode is None: guidance(mode)
+    config=JsonOptions("Options",json.dumps(OPTIONS[mode.value],indent=2))
     mode.on_value_change(lambda _:setattr(config,"value",json.dumps(OPTIONS[mode.value],indent=2)))
-    ui.label("Solver benchmark uses one immutable original MILP; external reconstruction masks require full exact reaction IDs and declared sample/model SHA. No fabricated benchmark values.").classes("t-small")
-    wall=number("Other validation worker hard wall time (s)",value=1800,min=30,max=7200)
+    if mode.value=="solver_benchmark":
+        ui.label("First smoke test: Scope = toy, Repeats = 1; select only installed solvers. Recorded scope requires a real recorded sample, not Reference template.").classes("t-small whitespace-normal")
+    elif mode.value=="reconstruction_comparison":
+        ui.label("External masks require exact reaction IDs and declared sample/model SHA.").classes("t-small")
+    with ui.expansion(language("Advanced computational settings","İleri hesaplama ayarları"),value=False).classes("w-full"):
+        wall=number("Other validation worker hard wall time (s)",value=1800,min=30,max=7200)
     out=ui.column().classes("w-full")
     async def go():
         start.disable();out.clear()
@@ -100,7 +105,7 @@ def panel(entry):
             except Exception as exc:ui.notify(str(exc),type="negative")
         ui.button("Open validation workspace",on_click=build).props("outline")
 def release_panel():
-    with ui.expansion(language("Distribution, updates & system diagnostics · Phase 9","Dağıtım, güncelleme ve sistem tanılama · Faz 9"),icon="settings").classes("w-full"):
+    with ui.expansion(language("Distribution, updates & system diagnostics","Dağıtım, güncelleme ve sistem tanılama"),icon="settings").classes("w-full"):
         ui.label(f"iMAT-Extended {VERSION} · local release candidate").classes("t-small")
         body=ui.column().classes("w-full")
         async def inspect():

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from nicegui import run,ui
-from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions
+from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions,module_selector
 from gui.jobs import JOBS
 from gui.phase3 import language,mini_table
 from phase3_analysis import load_run
@@ -45,7 +45,7 @@ def panel(entry):
             except Exception as exc:ui.notify(str(exc),type="negative");opener.enable()
         opener=ui.button(language("Open metabolic simulation workspace","Metabolik simülasyon alanını aç"),icon="biotech",on_click=start).props("outline")
 
-def dashboard(r):
+def dashboard(r, fixed_mode=None):
     import pandas as pd
     if r.solver.upper()=="MOCK":ui.label("MOCK runs do not support scientific simulation.");return
     ui.label(f"{r.label} · {len(r.matrix)} reactions · {len(r.matrix.columns)} samples").classes("t-small")
@@ -54,9 +54,10 @@ def dashboard(r):
     info=r.info.get("model") or {}
     model_path=text_input("Verified local SBML path",value=str((info.get("path") if isinstance(info,dict) else None) or DEFAULT_MODEL)).classes("w-full")
     sample=select({"":"Reference template",**{str(x):str(x) for x in r.matrix.columns}},value="",with_input=True,label="Model scope").classes("w-full")
-    reference=checkbox("Allow verified reference-only template for legacy run")
-    modes=select({k:language(v,TR[k]) for k,v in MODES.items()},value="environment",label="Simulation mode").classes("w-full")
-    guidance(modes)
+    with ui.expansion(language("Legacy model settings","Eski model ayarları"),value=False).classes("w-full"):
+        reference=checkbox("Allow verified reference-only template for legacy run")
+    modes=module_selector({k:language(v,TR[k]) for k,v in MODES.items()},default="environment",label="Simulation mode",fixed_mode=fixed_mode)
+    if fixed_mode is None: guidance(modes)
     with ui.expansion("Environment / reusable nutrient profile",value=False).classes("w-full"):
         ui.label("Bounds are signed reaction fluxes. Uptake direction is determined by the external metabolite coefficient. No medium is implicitly assumed.").classes("t-small")
         profile_name=text_input("Profile name",value="Original bounds").classes("w-full")
@@ -163,20 +164,23 @@ def dashboard(r):
             ui.button("Clear objective",on_click=lambda:setattr(obj,"value","{}")).props("outline")
             ui.button("Use ATP hydrolysis example",on_click=lambda:setattr(obj,"value",'{"MAR03964": 1}')).props("outline")
         direction=select(["max","min"],value="max",label="Objective direction")
-        genes=textarea("Optional gene KO IDs / unique labels").classes("w-full")
-        reactions=textarea("Optional reaction KO IDs").classes("w-full")
+        with ui.expansion(language("Gene / reaction perturbation","Gen / reaksiyon pertürbasyonu"),
+                          value=fixed_mode in {"moma","room","compare","rescue","gapfill"}).classes("w-full"):
+            genes=textarea("Optional gene KO IDs / unique labels").classes("w-full")
+            reactions=textarea("Optional reaction KO IDs").classes("w-full")
     form=ui.column().classes("w-full gap-2");out=ui.column().classes("w-full gap-2");fields={}
     solvers=["GLPK","SCIP","HIGHS","CBC","GUROBI","CPLEX"]
     def add(k,w):fields[k]=w;return w
     def redraw():
         form.clear();fields.clear();m=modes.value
         with form:
-            add("seconds",number("LP time per call (s)",value=30,min=1,max=300,step=1))
-            add("wall_seconds",number("Hard experiment wall-clock limit (s)",value=1800,min=30,max=7200,step=1))
-            if m in {"loopless","room","gapfill","moma","sampling"}:
-                add("solver",select(solvers,value=r.solver.upper() if r.solver.upper() in solvers else "GLPK",label="Installed native / COBRA solver"))
-                add("solver_threads",number("Solver threads requested",value=1,min=1,max=min(32,__import__("os").cpu_count() or 1),step=1))
-                add("solver_seconds",number("MILP limit where supported (s)",value=300,min=1,max=7200))
+            with ui.expansion(language("Solver & computational limits","Çözücü ve hesaplama sınırları"),value=False).classes("w-full"):
+                add("seconds",number("LP time per call (s)",value=30,min=1,max=300,step=1))
+                add("wall_seconds",number("Hard experiment wall-clock limit (s)",value=1800,min=30,max=7200,step=1))
+                if m in {"loopless","room","gapfill","moma","sampling"}:
+                    add("solver",select(solvers,value=r.solver.upper() if r.solver.upper() in solvers else "GLPK",label="Installed native / COBRA solver"))
+                    add("solver_threads",number("Solver threads requested",value=1,min=1,max=min(32,__import__("os").cpu_count() or 1),step=1))
+                    add("solver_seconds",number("MILP limit where supported (s)",value=300,min=1,max=7200))
             if m in {"fva","pfba","sampling"}:add("fraction",number("Retained primary objective fraction",value=1.,min=0,max=1,step=.05))
             if m=="fva":add("ids",textarea("Target reaction IDs (1–500)").classes("w-full"))
             if m=="loopless":

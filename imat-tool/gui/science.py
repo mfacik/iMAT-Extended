@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from nicegui import run,ui
-from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions
+from gui.science_widgets import number,select,text_input,textarea,checkbox,Status,summary,guidance,TaskBuilder,JsonOptions,module_selector
 from gui.jobs import JOBS
 from gui.backend import core, RESULTS_ROOT
 from gui.phase3 import mini_table,language
@@ -108,7 +108,7 @@ def panel(entry):
             opener.set_visibility(False)
         opener=ui.button(language("Open scientific workspace","Bilimsel çalışma alanını aç"),on_click=start,icon="science").props("outline")
 
-def dashboard(r):
+def dashboard(r, fixed_mode=None):
     import pandas as pd
     from science_model import BUILTIN_TASKS
     if r.solver.upper()=="MOCK":
@@ -116,8 +116,8 @@ def dashboard(r):
     ui.label(f"{r.label} · {len(r.matrix)} reactions · {len(r.matrix.columns)} samples · {r.solver}").classes("t-small")
     if not r.model_identity:ui.label("Legacy run: no recorded model SHA. Only generic reference-template LP and recorded activity statistics are available.").classes("t-small")
     options={k:language(v,TR[k]) for k,v in MODES.items()}
-    mode=select(options,value="qc",label=language("Scientific module","Bilimsel modül")).classes("w-full")
-    guidance(mode)
+    mode=module_selector(options,default="qc",label=language("Scientific module","Bilimsel modül"),fixed_mode=fixed_mode)
+    if fixed_mode is None: guidance(mode)
     form=ui.column().classes("w-full gap-2")
     output=ui.column().classes("w-full gap-2")
     widgets={}
@@ -136,15 +136,17 @@ def dashboard(r):
                 initial="" if "" in sample_options else str(r.matrix.columns[0])
                 add("sample",select(sample_options,value=initial,label="Sample / template",with_input=True).classes("w-full"))
                 if m in LP:
-                    add("reference",checkbox("Allow generic reference-only QA for legacy runs",value=False))
-                    add("seconds",number("LP time limit per call (seconds)",value=30,min=1,max=300,step=1))
-                    ui.label("LP prefers native highspy; SciPy HiGHS and CPLEX are logged recovery engines on numerical failure; original bounds and checks are unchanged.").classes("t-small")
+                    with ui.expansion(language("Advanced computational settings","İleri hesaplama ayarları"),value=False).classes("w-full"):
+                        add("reference",checkbox("Allow generic reference-only QA for legacy runs",value=False))
+                        add("seconds",number("LP time limit per call (seconds)",value=30,min=1,max=300,step=1))
+                        ui.label("LP prefers native highspy; SciPy HiGHS and CPLEX are logged recovery engines on numerical failure; original bounds and checks are unchanged.").classes("t-small")
             if m in REPLAY:
-                solvers=["GLPK","SCIP","HIGHS","CBC","GUROBI","CPLEX"]
-                add("solver",select(solvers,value=r.solver.upper() if r.solver.upper() in solvers else "GLPK",label="Installed iMAT solver"))
-                add("solve_seconds",number("Solver limit per call where supported (seconds)",value=300,min=1,max=7200))
-                add("solver_threads",number("Solver threads requested",value=1,min=1,max=min(32,__import__("os").cpu_count() or 1),step=1))
-                add("timeout",number("Hard experiment wall limit (seconds)",value=1800,min=30,max=7200))
+                with ui.expansion(language("Solver & computational limits","Çözücü ve hesaplama sınırları"),value=False).classes("w-full"):
+                    solvers=["GLPK","SCIP","HIGHS","CBC","GUROBI","CPLEX"]
+                    add("solver",select(solvers,value=r.solver.upper() if r.solver.upper() in solvers else "GLPK",label="Installed iMAT solver"))
+                    add("solve_seconds",number("Solver limit per call where supported (seconds)",value=300,min=1,max=7200))
+                    add("solver_threads",number("Solver threads requested",value=1,min=1,max=min(32,__import__("os").cpu_count() or 1),step=1))
+                    add("timeout",number("Hard experiment wall limit (seconds)",value=1800,min=30,max=7200))
                 ui.label("One isolated process; partial completed results retained. Exact optimality required.").classes("t-small")
                 if m=="alternatives":add("count",number("Maximum distinct indicator assignments",value=5,min=2,max=20,step=1))
                 else:
@@ -161,9 +163,17 @@ def dashboard(r):
                 add("absent",number("Low frequency",value=.25,min=0,max=1,step=.05))
             if m=="differential":
                 add("design",select({"independent":"Independent cohorts","paired":"Matched run comparison","adjusted":"Adjusted logistic regression"},value="independent",label="Design"))
-                add("prior",text_input("Prior completed run folder (paired only)").classes("w-full"))
-                add("group",select(["",r.control,r.case],value="",label="Paired sample group (blank = all)"))
-                add("covariates",text_input("Covariates CSV/TSV/XLSX path (adjusted only)").classes("w-full"))
+                with ui.column().classes("w-full gap-2") as paired_fields:
+                    add("prior",text_input("Prior completed run folder (paired only)").classes("w-full"))
+                    add("group",select(["",r.control,r.case],value="",label="Paired sample group (blank = all)"))
+                with ui.column().classes("w-full gap-2") as adjusted_fields:
+                    add("covariates",text_input("Covariates CSV/TSV/XLSX path (adjusted only)").classes("w-full"))
+                    add("ids",textarea("Reaction IDs (comma/space separated; adjusted only)",value="").classes("w-full"))
+                def show_design(_=None):
+                    paired_fields.set_visibility(widgets["design"].value=="paired")
+                    adjusted_fields.set_visibility(widgets["design"].value=="adjusted")
+                    widgets["confirmed"].value=False
+                widgets["design"].on_value_change(show_design)
                 add("confirmed",checkbox("I confirm the selected design and biological independence/pairing."))
             if m in {"pathways","metabolites"}:
                 add("min_size",number("Minimum member reactions",value=2,min=2,max=500))
@@ -181,8 +191,9 @@ def dashboard(r):
                 add("objective",text_input("Objective reaction ID"+(" (optional)" if m=="fva" else ""),value="" if m=="fva" else "MAR03964").classes("w-full"))
                 if m!="fva":add("direction",select(["max","min"],value="max",label="Direction"))
                 else:add("fraction",number("Retained maximum objective fraction",value=1.,min=0,max=1,step=.05))
-            if m in {"qc","fva","knockout","differential"}:
-                add("ids",textarea("Reaction IDs (comma/space separated; optional for QC, adjusted only for differential)",value="").classes("w-full"))
+            if m=="differential": show_design()
+            if m in {"qc","fva","knockout"}:
+                add("ids",textarea("Reaction IDs (comma/space separated; optional for QC)",value="").classes("w-full"))
             if m=="knockout":add("genes",textarea("Gene product IDs or unique labels").classes("w-full"))
     mode.on_value_change(lambda _:redraw());redraw()
     async def execute():
