@@ -2,9 +2,9 @@
 
 **An extended standalone application for transcriptomics-driven metabolic network analysis.**
 
-iMAT-Extended is a community-developed extension of the original iMAT application developed by Burak Keskin ([Bioinformatikci](https://github.com/Bioinformatikci/bioinformatics-portfolio-projects)).
+iMAT-Extended is a community-developed extension of the original iMAT application developed by [Bioinformatikci](https://github.com/Bioinformatikci/bioinformatics-portfolio-projects).
 
-This project focuses on improving computational reliability, solver compatibility, resource management, and usability while preserving the original TROPPO iMAT mathematical formulation.
+This project focuses on improving computational reliability, solver compatibility, resource management, and usability while preserving the original functions.
 
 ## Key Extensions
 
