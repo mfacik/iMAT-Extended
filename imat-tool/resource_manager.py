@@ -210,6 +210,8 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
     state = probe.read()
     slots = cpu_slots() if slots is None else max(1, slots)
     policy = make_policy(task_count, requested, solver, state, slots)
+    pause_request = getattr(ctx, "pause_requested", None)
+    pause_ack = getattr(ctx, "pause_ack", None)
     control = getattr(ctx, "live_resources", None)
     applied = control.get() if control is not None else None
     if applied is not None:
@@ -280,9 +282,17 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
                             f"estimate {policy.estimated_bytes/GIB:g} GiB; CPU target {policy.cpu_target:g}%. "
                             "Active solves are not interrupted.")
                     waiting_memory = False
+            pausing = bool(pause_request is not None and pause_request.is_set())
+            if pause_ack is not None:
+                if pausing and pending and not active:
+                    if not pause_ack.is_set():
+                        ctx.log("Paused at sample boundaries. Completed checkpoints retained; resume to continue.")
+                    pause_ack.set()
+                else:
+                    pause_ack.clear()
             for slot in list(active.values()):
                 if slot.ready and slot.task is None and not slot.closing:
-                    if not pending or sum(not s.closing for s in active.values()) > policy.max_workers:
+                    if pausing or not pending or sum(not s.closing for s in active.values()) > policy.max_workers:
                         close(slot)
                     else:
                         # Loaded worker can proceed without spawning another model.
@@ -298,7 +308,9 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
             starting = sum(not s.ready for s in active.values())
             busy = sum(s.task is not None for s in active.values())
             idle = sum(s.ready and s.task is None and not s.closing for s in active.values())
-            if pending and not active:
+            if pausing:
+                pass  # Existing solves finish; no new tasks or workers are dispatched.
+            elif pending and not active:
                 insufficient = (control is not None and solver != "MOCK" and state.available is not None
                                 and state.available < policy.reserve_bytes + policy.estimated_bytes)
                 if insufficient:
@@ -365,6 +377,8 @@ def run_pool(task_count, command, *, solver, requested, cwd, ctx,
             raise RuntimeError("Incomplete adaptive worker results")
         return PoolResult(peak, policy)
     finally:
+        if pause_ack is not None:
+            pause_ack.clear()
         for slot in active.values():
             if slot.process.poll() is None:
                 slot.process.terminate()

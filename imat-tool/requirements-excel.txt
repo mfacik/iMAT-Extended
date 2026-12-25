@@ -1,0 +1,2 @@
+# Optional Excel (.xlsx) import, installed only on explicit request.
+openpyxl==3.1.5

@@ -8,8 +8,9 @@ from typing import Callable
 from nicegui import run, ui
 
 from gui import util
-from gui.backend import UPLOADS_ROOT, core
+from gui.backend import UPLOADS_ROOT, core, IS_FAKE
 from gui.jobs import JOBS, STAGE_NAMES, SESSION, Job
+import user_preferences as prefs
 
 P_FORMAT = ("v => (v === null || v === undefined || v === '') ? '—' : (typeof v !== 'number' ? v : "
             "(v !== 0 && Math.abs(v) < 1e-3 ? v.toExponential(2) : v.toFixed(4)))")
@@ -258,6 +259,12 @@ def results_view(run_info: dict, *, show_header: bool = True, example: bool = Fa
         elif not target:
             note("info", "No plots were found in this run's figures folder.")
 
+        # Phase 3 is lazy and read-only; original plots/tables remain available.
+        from gui.phase3 import panel as phase3_panel
+        phase3_panel(run_info)
+        from gui.science import panel as science_panel
+        science_panel(run_info)
+
         _tables(tables, control, case, target)
 
         if run_info.get("summary_text"):
@@ -485,7 +492,17 @@ class RunPanel:
     def _render_cancel(self, confirm: bool = False) -> None:
         self.cancel_row.clear()
         job = JOBS.current
-        if not job or job.kind != self.kind or not job.running:
+        if not job or job.kind != self.kind:
+            return
+        language=prefs.load().get("language","en")
+        def label(en,tr): return tr if language=="tr" else en
+        if not job.running:
+            if job.status=="failed":
+                with self.cancel_row:
+                    def report():
+                        archive=prefs.support_bundle(job,SESSION.upload_folder())
+                        ui.download.file(archive)
+                    ui.button(label("Download error report","Hata raporunu indir"),icon="download",on_click=report).props("outline")
             return
         with self.cancel_row:
             if job.cancel.is_set():
@@ -496,7 +513,17 @@ class RunPanel:
                 ui.button("Stop run", icon="stop", on_click=self._cancel).props("unelevated color=negative")
                 ui.button("Keep running", on_click=lambda: self._render_cancel(False)).props("flat")
             else:
-                ui.button("Cancel run", icon="close", on_click=lambda: self._render_cancel(True)) \
+                if not IS_FAKE and job.stage=="imat" and not job.cancel.is_set():
+                    def toggle_pause():
+                        if job.pause_requested.is_set(): job.pause_requested.clear()
+                        else: job.pause_requested.set()
+                        self._render_cancel()
+                    ui.button(label("Resume queue","Kuyruğu sürdür") if job.pause_requested.is_set() else label("Pause after active samples","Aktif örneklerden sonra duraklat"),
+                              icon="play_arrow" if job.pause_requested.is_set() else "pause",on_click=toggle_pause).props("outline")
+                    if job.pause_requested.is_set():
+                        ui.label(label("Paused" if job.pause_ack.is_set() else "Waiting for active samples to finish",
+                                       "Duraklatıldı" if job.pause_ack.is_set() else "Aktif örneklerin bitmesi bekleniyor")).classes("t-small")
+                ui.button(label("Cancel run","Analizi iptal et"), icon="close", on_click=lambda: self._render_cancel(True)) \
                     .props("outline").classes("btn-danger")
 
     def _cancel(self) -> None:
@@ -537,11 +564,15 @@ class RunPanel:
                   "cancelled": "Cancelled"}[job.status]
         if job.running and job.cancel.is_set():
             status = "Stopping…"
+        elif job.running and job.stage=="imat" and job.pause_requested.is_set():
+            status = "Paused at sample boundary" if job.pause_ack.is_set() else "Pausing after active samples…"
         self.status.text = status
         self.resources.text = job.resources if job.stage == "imat" else ""
         self.advanced.set_visibility(job.running and not job.cancel.is_set())
         cancelling = job.running and job.cancel.is_set()
-        if self.last_status != job.status or cancelling != getattr(self, "_cancelling", False):
+        pause_state=(job.stage,job.pause_requested.is_set(),job.pause_ack.is_set())
+        if self.last_status != job.status or cancelling != getattr(self, "_cancelling", False) or pause_state != getattr(self,"_paused_state",None):
+            self._paused_state=pause_state
             changed = self.last_status is not None and self.last_status != job.status
             self._cancelling = cancelling
             self.last_status = job.status

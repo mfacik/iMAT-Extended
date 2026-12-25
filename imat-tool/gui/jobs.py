@@ -39,6 +39,9 @@ class Session:
     expression_name: str | None = None
     expression_info: dict | None = None
     expression_error: str | None = None
+    quality_report: dict | None = None
+    quality_path: Path | None = None
+    import_options: dict = field(default_factory=dict)
     metadata_path: Path | None = None
     metadata_name: str | None = None
     metadata_info: dict | None = None
@@ -149,6 +152,8 @@ class Job:
     workers: int | None = None              # peak count, parsed from the core's log
     resources: str = ""                     # latest adaptive scheduler telemetry
     live_resources: LiveResources = field(default_factory=LiveResources)
+    pause_requested: threading.Event = field(default_factory=threading.Event)
+    pause_ack: threading.Event = field(default_factory=threading.Event)
 
     @property
     def running(self) -> bool:
@@ -212,8 +217,9 @@ class JobManager:
 
     def start(self, kind: str, description: str, work: Callable[[Any], Any],
               on_done: Callable[[Job], None] | None = None) -> Job:
-        with self.lock:
-            if self.busy:
+        from science_runtime import gate, busy as science_busy
+        with gate, self.lock:
+            if self.busy or science_busy():
                 raise RuntimeError("Another analysis is already running. Wait for it to finish or cancel it.")
             stages = STAGES_BASELINE if kind == "baseline" else STAGES_TARGET
             job = Job(id=next(self._ids), kind=kind, stages=stages, description=description)
@@ -252,10 +258,24 @@ class JobManager:
 
         ctx = core.RunContext(log=log, progress=progress, cancel=job.cancel, results_root=RESULTS_ROOT)
         ctx.live_resources = job.live_resources
+        ctx.pause_requested = job.pause_requested
+        ctx.pause_ack = job.pause_ack
 
         def runner() -> None:
             try:
                 result = work(ctx)
+                # The analysis is already complete; reporting must never turn a
+                # successful scientific run into a failed run.
+                try:
+                    from gui.backend import IS_FAKE
+                    import os
+                    if not IS_FAKE and os.environ.get("IMAT_AUTO_REPORT","1") != "0" and isinstance(result,dict) and result.get("output"):
+                        log("Generating automatic Phase 3 HTML report from recorded results...")
+                        from phase3_reports import automatic_report
+                        report_path=automatic_report(core.load_run(result["output"]))
+                        log(f"Phase 3 HTML report saved: {report_path.name}")
+                except Exception as report_error:
+                    log(f"Phase 3 report unavailable; analysis results remain complete: {report_error}")
                 with self.lock:
                     job.result = result
                     job.status = "done"

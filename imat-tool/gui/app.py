@@ -17,13 +17,72 @@ from gui.views import note, tag
 
 from solver_support import OPTIONAL_SOLVERS, REAL_SOLVERS, install_command, install_solver_package, solver_status
 from cplex_setup import configure_cplex, studio_candidates, last_setup_result
+import data_management as data_import
+import user_preferences as prefs
+from uuid import uuid4
 import model_source  # noqa: E402  (repository root is on sys.path via gui.backend)
 
 APP_TITLE = "Human-GEM iMAT"
 EXAMPLE_LABEL = "Example results — synthetic 4 control + 4 AD demo, produced with Gurobi"
 GLPK_WARNING = ("GLPK (free) is supported but very slow on the full Human-GEM model — expect a long run per "
                 "sample (potentially hours). Consider a verified alternative solver for large models.")
-PREFS = {"dark": False}
+PREFS = prefs.load()
+
+TRANSLATIONS = {
+    'Your sample groups': 'Örnek gruplarınız',
+    'Choose a solver': 'Çözücü seçin',
+    'Select a solver': 'Çözücü seçin',
+    'Choose solver': 'Çözücü seçin',
+    'Metabolic model': 'Metabolik model',
+    'Model': 'Model',
+    'Check model': 'Modeli kontrol et',
+    'Check again': 'Tekrar kontrol et',
+    'Browse': 'Gözat',
+    'Connect and verify': 'Bağlan ve doğrula',
+    'Start run': 'Analizi başlat',
+    'Run settings': 'Analiz ayarları',
+    'Analysis options': 'Analiz seçenekleri',
+    'Results history': 'Analiz geçmişi',
+    'Proceed to results': 'Sonuçlara geç',
+    'Review and run': 'Kontrol et ve çalıştır',
+    'Target list format': 'Hedef listesi biçimi',
+    'Use demo target list': 'Demo hedef listesini kullan',
+    'Start target analysis': 'Hedef analizini başlat',
+    'Cancel run': 'Analizi iptal et',
+    'Profile saved': 'Profil kaydedildi',
+    'Profile applied. Check solver and model before starting.': 'Profil uygulandı. Başlatmadan önce çözücüyü ve modeli kontrol edin.',
+
+    "Data import options":"Veri içe aktarma seçenekleri"," (optional)":" (isteğe bağlı)","Profile saved":"Profil kaydedildi","New analysis":"Yeni analiz","Results history":"Analiz geçmişi","Example results":"Örnek sonuçlar","Help":"Yardım",
+    "Data":"Veri","Groups":"Gruplar","Solver":"Çözücü","Run":"Çalıştır","Results":"Sonuçlar","Target list":"Hedef listesi",
+    "Your data":"Verileriniz","Expression matrix":"Ekspresyon matrisi","Sample metadata":"Örnek meta verisi",
+    "Replace file":"Dosyayı değiştir","Use this path":"Bu yolu kullan","Continue to groups":"Gruplara devam et",
+    "File format examples":"Dosya biçimi örnekleri","Your groups":"Gruplarınız","Control group":"Kontrol grubu",
+    "Continue to solver":"Çözücüye devam et","Continue to run":"Analize devam et","Back":"Geri",
+    "Run analysis":"Analizi çalıştır","Start analysis":"Analizi başlat","New analysis":"Yeni analiz",
+    "Analysis results":"Analiz sonuçları","Open results folder":"Sonuç klasörünü aç","No analyses yet":"Henüz analiz yok",
+    "Start a new analysis":"Yeni analiz başlat","Search runs":"Analizlerde ara","All solvers":"Tüm çözücüler",
+    "All statuses":"Tüm durumlar","All workflows":"Tüm iş akışları","No matching runs":"Eşleşen analiz yok",
+    "Saved analysis profiles":"Kayıtlı analiz profilleri","Profile name":"Profil adı","Save profile":"Profili kaydet",
+    "Apply profile":"Profili uygula","Delete profile":"Profili sil","Edit metadata":"Meta veriyi düzenle",
+    "Save and validate":"Kaydet ve doğrula","Cancel":"İptal","Data quality report":"Veri kalite raporu",
+    "Download quality report":"Kalite raporunu indir","Expression distribution":"Ekspresyon dağılımı",
+    "Gene mapping table (optional)":"Gen eşleme tablosu (isteğe bağlı)","Excluded sample columns (optional)":"Hariç tutulacak sütunlar (isteğe bağlı)",
+    "Missing cells":"Eksik hücreler","Invalid cells":"Geçersiz hücreler","Duplicate gene rows":"Tekrarlanan gen satırları",
+    "Normalized IDs":"Normalize edilen kimlikler","Input rows":"Girdi satırları",
+    "Analysis completed":"Analiz tamamlandı","Analysis failed":"Analiz başarısız","Analysis cancelled":"Analiz iptal edildi",
+    "Switch light / dark":"Açık / koyu tema","Download error report":"Hata raporunu indir",
+    "Select a profile":"Profil seçin","Use demo data (4 control + 4 AD, synthetic)":"Demo veriyi kullan (4 kontrol + 4 AD, sentetik)",
+    "Drop a file here, or click to choose one":"Dosyayı buraya bırakın veya seçin",
+    "Or use a file on this computer":"Veya bu bilgisayardaki bir dosyayı kullanın",
+    "Checking the file…":"Dosya kontrol ediliyor…","Checking…":"Kontrol ediliyor…","Ready":"Hazır",
+    "Needs attention":"Kontrol gerekli","This file cannot be used yet":"Bu dosya henüz kullanılamaz",
+    "Samples (columns)":"Örnekler (sütunlar)","Gene rows":"Gen satırları","Protein-coding genes kept":"Protein kodlayan genler",
+    "First rows (first 6 columns)":"İlk satırlar (ilk 6 sütun)","Run efficiency":"Analiz verimliliği",
+    "Adaptive resource management":"Adaptif kaynak yönetimi","Worker limit":"Worker sınırı",
+    "Altered reaction selection":"Değişen reaksiyon seçimi","Language":"Dil",
+}
+def tr(text):
+    return TRANSLATIONS.get(text,text) if PREFS.get("language")=="tr" else text
 STEPS = ((1, "Data"), (2, "Groups"), (3, "Solver"), (4, "Run"), (5, "Results"), (6, "Target list"))
 
 
@@ -37,6 +96,7 @@ def frame(active: str):
 
     def toggle_dark() -> None:
         PREFS["dark"] = not PREFS["dark"]
+        prefs.set_pref("dark", PREFS["dark"])
         dark.set_value(PREFS["dark"])
         dark_button.props(f"icon={'light_mode' if PREFS['dark'] else 'dark_mode'}")
 
@@ -51,12 +111,22 @@ def frame(active: str):
         if IS_FAKE:
             ui.html('<span class="tag tag-warn">Simulated backend</span>', sanitize=False) \
                 .tooltip(f"Fake core in use ({FAKE_REASON}). Results are simulated.")
+        def language_changed(e):
+            PREFS["language"] = e.value
+            prefs.set_pref("language", e.value)
+            ui.navigate.to({"new":"/","history":"/history","examples":"/examples","help":"/help"}.get(active,"/"))
+        ui.select({"en":"EN","tr":"TR"}, value=PREFS["language"], on_change=language_changed).props("dense outlined").classes("w-20")
         dark_button = ui.button(on_click=toggle_dark).props(
             f"flat round dense icon={'light_mode' if PREFS['dark'] else 'dark_mode'}").classes("btn-quiet") \
-            .tooltip("Switch light / dark")
+            .tooltip(tr("Switch light / dark"))
 
+    notified = {JOBS.current.id} if JOBS.current and not JOBS.current.running else set()
     def update_status() -> None:
         job = JOBS.current
+        if job and not job.running and job.id not in notified:
+            notified.add(job.id)
+            msg = {"done":"Analysis completed","failed":"Analysis failed","cancelled":"Analysis cancelled"}.get(job.status,"Analysis completed")
+            ui.notify(tr(msg), type="positive" if job.status=="done" else "warning" if job.status=="cancelled" else "negative")
         if job and job.running:
             status.text = f"Running: {job.stage_text()}"
             status.props("icon=sync")
@@ -75,7 +145,7 @@ def frame(active: str):
                                       ("help", "Help", "help_outline", "/help")):
             with ui.link(target=url).classes("nav-link" + (" active" if key == active else "")):
                 ui.icon(icon)
-                ui.label(label)
+                ui.label(tr(label))
         ui.space()
         ui.label("Human-GEM 1.12.0 with COBAMP and TROPPO iMAT. For research use, not for clinical decisions.") \
             .classes("nav-foot")
@@ -102,7 +172,7 @@ def _goto_job() -> None:
 
 def page_heading(title: str, lead: str | None = None) -> None:
     with ui.column().classes("gap-2"):
-        ui.label(title).classes("t-title")
+        ui.label(tr(title)).classes("t-title")
         if lead:
             ui.label(lead).classes("t-lead")
 
@@ -121,7 +191,7 @@ class Wizard:
         self.checking_license = False
         self.installing_gurobi = False
         self.checking_model = False
-        self.path_inputs: dict[str, str] = {}
+        self.path_inputs: dict[str, str] = self.s.import_options
         self.replacing: set[str] = set()
         self.anchor = ui.element("div").style("display:none")
         self.build()
@@ -129,7 +199,7 @@ class Wizard:
             ui.timer(0.7, self.watch)
 
     def build(self) -> None:
-        page_heading("New analysis",
+        page_heading(tr("New analysis"),
                      "Turn a gene-expression matrix into per-sample metabolic reaction activity with Human-GEM "
                      "and iMAT, then compare your case and control groups. Your input files are never changed.")
         self.s.furthest = max(self.s.furthest, self.s.step)
@@ -189,7 +259,7 @@ class Wizard:
                             ui.icon("check").style("font-size: 17px")
                         else:
                             ui.label(str(number))
-                    ui.label(label + (" (optional)" if number == 6 and state == "current" else "")).classes("pw-label")
+                    ui.label(tr(label) + (tr(" (optional)") if number == 6 and state == "current" else "")).classes("pw-label")
                     if self.s.source_run and number <= 3:
                         ui.label(f"from {self.s.source_run}").classes("pw-from")
                 if can:
@@ -231,7 +301,7 @@ class Wizard:
             with ui.row().classes("gap-2 q-mt-md"):
                 ui.button("Go to target list", on_click=lambda: self.go(6)) \
                     .props("unelevated icon-right=arrow_forward").classes("btn-primary")
-                ui.button("Start a new analysis", icon="restart_alt", on_click=self.new_analysis).props("flat")
+                ui.button(tr("Start a new analysis"), icon="restart_alt", on_click=self.new_analysis).props("flat")
 
     def locked_note(self) -> bool:
         if JOBS.busy:
@@ -263,22 +333,36 @@ class Wizard:
         with ui.element("div").classes("panel"):
             with ui.row().classes("items-start justify-between w-full gap-4 flex-wrap"):
                 with ui.column().classes("gap-1 min-w-0").style("flex: 1 1 380px"):
-                    ui.label("Your data").classes("t-h2")
-                    ui.label("Provide a gene-expression matrix and a sample metadata file, both tab-separated. "
+                    ui.label(tr("Your data")).classes("t-h2")
+                    ui.label("Provide a gene-expression matrix and a sample metadata file, in CSV, TSV or XLSX format. "
                              "Or try the tool first with the bundled synthetic cohort.").classes("t-body")
-                demo = ui.button("Use demo data (4 control + 4 AD, synthetic)", icon="science",
+                demo = ui.button(tr("Use demo data (4 control + 4 AD, synthetic)"), icon="science",
                                  on_click=self.use_demo).props("outline")
                 demo.set_enabled(not locked)
             if s.using_demo:
                 note("info", "The demo cohort is synthetic practice data. Its results are not biological or "
                      "clinical findings.", title="Demo data selected")
-        self.file_panel("expression", "Expression matrix",
-                        "Genes in rows, samples in columns (.tsv or .tsv.gz).", locked)
-        self.file_panel("metadata", "Sample metadata",
-                        "Two columns: sample_id and group (.tsv).", locked)
-        with ui.expansion("File format examples", icon="table_view").classes("w-full panel panel-tight"):
+        with ui.expansion(tr("Data import options"), icon="tune").classes("w-full panel panel-tight"):
+            mapping=ui.input(tr("Gene mapping table (optional)"),value=self.path_inputs.get("gene_mapping",""),
+                             placeholder="C:/.../gene_mapping.tsv").classes("w-full")
+            mapping.on_value_change(lambda e:self.path_inputs.__setitem__("gene_mapping",e.value or ""))
+            mapping.set_enabled(not locked)
+            excluded=ui.input(tr("Excluded sample columns (optional)"),value=self.path_inputs.get("excluded_columns",""),
+                              placeholder="annotation, description").classes("w-full")
+            excluded.on_value_change(lambda e:self.path_inputs.__setitem__("excluded_columns",e.value or ""))
+            excluded.set_enabled(not locked)
+            ui.label("Mapping: gene_id, gene_name, optional biotype. Unknown/ambiguous symbols are rejected. "
+                     "Exclude annotations explicitly; only remaining columns are samples. Apply by reloading the expression file.").classes("t-small")
+        self.file_panel("expression", tr("Expression matrix"),
+                        "Genes in rows, samples in columns (.csv, .tsv, .tsv.gz, .xlsx).", locked)
+        self.file_panel("metadata", tr("Sample metadata"),
+                        "Two columns: sample_id and group (.csv, .tsv or .xlsx).", locked)
+        if not locked:
+            ui.button(tr("Edit metadata"), icon="edit", on_click=self.edit_metadata).props("outline")
+        self.quality_panel()
+        with ui.expansion(tr("File format examples"), icon="table_view").classes("w-full panel panel-tight"):
             views.format_examples()
-        self.nav_row(None, 2, "Continue to groups", s.data_ready(),
+        self.nav_row(None, 2, tr("Continue to groups"), s.data_ready(),
                      "Add both files without errors to continue.")
 
     def file_panel(self, kind: str, title: str, subtitle: str, locked: bool) -> None:
@@ -296,29 +380,29 @@ class Wizard:
                     status_tag = ("Checking…", "") if busy else (("Needs attention", "err") if error or (
                         info and info.get("problems")) else ("Ready", "ok") if info else ("", ""))
                     if status_tag[0]:
-                        tag(*status_tag)
+                        tag(tr(status_tag[0]),status_tag[1])
             ready = bool(info) and not error and not (info or {}).get("problems")
             if ready and kind not in self.replacing and not locked:
-                ui.button("Replace file", icon="swap_horiz",
+                ui.button(tr("Replace file"), icon="swap_horiz",
                           on_click=lambda k=kind: (self.replacing.add(k), self.refresh())) \
                     .props("flat dense").classes("btn-quiet self-start")
             elif not locked:
                 with ui.row().classes("w-full gap-4 items-stretch flex-wrap q-mt-sm"):
                     with ui.element("div").classes("dropzone").style("flex: 1 1 300px; min-width: 0"):
-                        ui.upload(label="Drop a file here, or click to choose one", auto_upload=True,
+                        ui.upload(label=tr("Drop a file here, or click to choose one"), auto_upload=True,
                                   max_file_size=4 * 1024 ** 3,
                                   on_upload=lambda e, k=kind: self.uploaded(k, e),
                                   on_rejected=lambda: ui.notify("That file was rejected (too large).", type="negative")) \
-                            .props('accept=".tsv,.gz,.txt,.tsv.gz" flat bordered=false hide-upload-btn color=transparent text-color=primary') \
+                            .props('accept=".csv,.tsv,.gz,.txt,.tsv.gz,.xlsx" flat bordered=false hide-upload-btn color=transparent text-color=primary') \
                             .classes("w-full")
                     with ui.column().classes("gap-2").style("flex: 1 1 300px; min-width: 0"):
-                        ui.label("Or use a file on this computer").classes("t-small")
+                        ui.label(tr("Or use a file on this computer")).classes("t-small")
                         field = ui.input(placeholder="/path/to/" + ("expression.tsv.gz" if kind == "expression" else "metadata.tsv"),
                                          value=self.path_inputs.get(kind, "")) \
                             .props("outlined dense clearable").classes("w-full")
                         field.on_value_change(lambda e, k=kind: self.path_inputs.__setitem__(k, e.value or ""))
                         field.on("keydown.enter", lambda k=kind: self.use_path(k))
-                        ui.button("Use this path", on_click=lambda k=kind: self.use_path(k)) \
+                        ui.button(tr("Use this path"), on_click=lambda k=kind: self.use_path(k)) \
                             .props("outline").classes("self-start")
             if path is not None:
                 with ui.row().classes("items-center gap-2 w-full q-mt-sm"):
@@ -329,7 +413,7 @@ class Wizard:
             if busy:
                 with ui.row().classes("items-center gap-2"):
                     ui.spinner(size="sm")
-                    ui.label("Checking the file…").classes("t-small")
+                    ui.label(tr("Checking the file…")).classes("t-small")
             elif error:
                 note("error", html.escape(error), title="This file cannot be used yet")
             elif info and kind == "expression":
@@ -347,7 +431,7 @@ class Wizard:
         preview = info.get("preview") or []
         if preview:
             header = list(preview[0])
-            ui.label("First rows (first 6 columns)").classes("t-small")
+            ui.label(tr("First rows (first 6 columns)")).classes("t-small")
             cols = [{"name": h, "field": h, "label": h, "align": "left"} for h in header]
             rows = [dict(r, _i=i) for i, r in enumerate(preview)]
             ui.table(columns=cols, rows=rows, row_key="_i").classes("data-table preview-table") \
@@ -405,8 +489,11 @@ class Wizard:
         if demo:
             self.path_inputs.pop(kind, None)
         path = path.resolve() if path.exists() else path
+        if kind == "expression":
+            self.s.quality_report = None
+            self.s.quality_path = None
         setattr(s, f"{kind}_path", path)
-        setattr(s, f"{kind}_name", name)
+        setattr(s, f"{kind}_name", name or path.name)
         setattr(s, f"{kind}_info", None)
         setattr(s, f"{kind}_error", None)
         if kind == "expression":
@@ -417,8 +504,23 @@ class Wizard:
         setattr(self, f"busy_{kind}", True)
         self.refresh()
         try:
+            if not demo:
+                if kind == "expression":
+                    mapping=(self.path_inputs.get("gene_mapping") or "").strip().strip('"')
+                    excluded=[v.strip() for v in self.path_inputs.get("excluded_columns","").split(",") if v.strip()]
+                    path, self.s.quality_report, self.s.quality_path = await run.io_bound(
+                        lambda: data_import.prepare_expression(path, s.upload_folder(), (mapping or None) if not demo else None, excluded_columns=excluded if not demo else ()))
+                else:
+                    path = await run.io_bound(data_import.prepare_metadata, path, s.upload_folder())
+                setattr(s, f"{kind}_path", path)
             if kind == "expression":
                 s.expression_info = await run.io_bound(core.inspect_expression, path)
+                if demo:
+                    try:
+                        _,s.quality_report,s.quality_path=await run.io_bound(
+                            lambda:data_import.prepare_expression(path,s.upload_folder(),model_genes=data_import.current_model_genes()))
+                    except (OSError,ValueError):
+                        pass  # The bundled original demo still works without preview.
             if s.metadata_path is not None and (kind == "metadata" or s.metadata_info or s.metadata_error):
                 self.busy_metadata = True
                 samples = (s.expression_info or {}).get("samples")
@@ -428,6 +530,10 @@ class Wizard:
                 except (core.InputError, OSError, ValueError) as exc:
                     s.metadata_info, s.metadata_error = None, str(exc)
         except (core.InputError, OSError, ValueError) as exc:
+            if kind=="expression" and getattr(exc,"quality_path",None):
+                import json
+                self.s.quality_path=exc.quality_path
+                self.s.quality_report=json.loads(self.s.quality_path.read_text(encoding="utf-8"))
             setattr(s, f"{kind}_error", _plain_error(exc))
         finally:
             self.busy_expression = self.busy_metadata = False
@@ -436,6 +542,63 @@ class Wizard:
         s.touch()
         if refresh:
             self.refresh()
+
+    def quality_panel(self) -> None:
+        report=self.s.quality_report
+        if not report: return
+        with ui.expansion(tr("Data quality report"),icon="analytics",value=True).classes("w-full panel"):
+            views.readout([(str(report["rows"]),tr("Input rows"),False),
+                           (str(report["missing_cells"]),tr("Missing cells"),False),
+                           (str(report["invalid_cells"]),tr("Invalid cells"),False),
+                           (str(report["duplicate_gene_rows"]),tr("Duplicate gene rows"),False),
+                           (str(report["normalized_ids"]),tr("Normalized IDs"),False)])
+            coverage=report.get("model_gene_coverage")
+            if coverage:
+                views.readout([(str(coverage["matched_genes"]),"Model matched genes / Eşleşen genler",False),
+                               (str(coverage["missing_model_genes"]),"Missing model genes / Eksik model genleri",False),
+                               (str(coverage["unmapped_input_genes"]),"Unmapped genes / Eşleşmeyen genler",False)])
+                ui.label("Coverage refers to the model selected at import time.").classes("t-small")
+            if report["duplicate_gene_rows"]:
+                ui.label(report["duplicate_policy"]).classes("t-small")
+            distribution=report.get("distribution") or {}
+            if distribution:
+                ui.label(tr("Expression distribution")).classes("t-h3")
+                hist=distribution["histogram"]
+                ui.echart({"xAxis":{"type":"category","data":[f"{v:.3g}" for v in hist["edges"][:-1]]},
+                           "yAxis":{"type":"value"},"series":[{"type":"bar","data":hist["counts"]}],
+                           "tooltip":{"trigger":"axis"}}).classes("w-full h-48")
+                ui.label(f'Min {distribution["min"]:.4g} | Median {distribution["median"]:.4g} | Max {distribution["max"]:.4g}').classes("t-small")
+            path=self.s.quality_path
+            if path and path.is_file():
+                ui.button(tr("Download quality report"),icon="download",on_click=lambda:ui.download.file(path)).props("outline")
+
+    def edit_metadata(self) -> None:
+        if JOBS.busy: return
+        samples=(self.s.expression_info or {}).get("samples") or []
+        text="sample_id\tgroup\n"+"".join(str(x)+"\t\n" for x in samples)
+        path=self.s.metadata_path
+        if path and path.is_file():
+            try:
+                frame,_=data_import.read_table(path)
+                frame,_=data_import.columns(frame,("sample_id","group"))
+                if {"sample_id","group"}.issubset(frame.columns):
+                    text=frame[["sample_id","group"]].to_csv(sep="\t",index=False)
+            except (OSError,ValueError):
+                pass
+        with ui.dialog() as dialog, ui.card().classes("w-full max-w-3xl"):
+            ui.label(tr("Edit metadata")).classes("t-h2")
+            ui.label("Edit two tab-separated columns: sample_id and group. Original files will not be modified.").classes("t-small")
+            field=ui.textarea(value=text).classes("w-full").props("rows=15 outlined")
+            async def submit():
+                if JOBS.busy: return
+                dest=self.s.upload_folder()/f"metadata_edit_{uuid4().hex[:12]}.tsv"
+                dest.write_text(field.value or "",encoding="utf-8")
+                dialog.close()
+                await self.set_file("metadata",dest,"Edited metadata",demo=False)
+            with ui.row():
+                ui.button(tr("Save and validate"),on_click=submit)
+                ui.button(tr("Cancel"),on_click=dialog.close).props("flat")
+        dialog.open()
 
     # ---------------------------------------------------------------- step 2: groups
 
@@ -560,7 +723,7 @@ class Wizard:
     def model_options(self, locked: bool) -> None:
         s = self.s
         with ui.element("div").classes("panel"):
-            ui.label("Metabolic model").classes("t-h2")
+            ui.label(tr("Metabolic model")).classes("t-h2")
             ui.label("The genome-scale model iMAT runs on. The bundled Human-GEM 1.12.0 is the verified default; "
                      "you can use another SBML file, for example a newer Human-GEM release.").classes("t-body")
             with ui.column().classes("gap-3 w-full q-mt-sm"):
@@ -588,7 +751,7 @@ class Wizard:
                 .props("outlined dense").classes("min-w-0").style("flex: 1 1 260px")
             field.on_value_change(lambda e: setattr(s, "model_path", e.value or ""))
             field.on("keydown.enter", self.check_model)
-            ui.button("Check model", icon="fact_check", on_click=self.check_model).props("outline dense") \
+            ui.button(tr("Check model"), icon="fact_check", on_click=self.check_model).props("outline dense") \
                 .set_enabled(not locked and not self.checking_model)
         if self.checking_model:
             with ui.row().classes("items-center gap-2"):
@@ -615,8 +778,37 @@ class Wizard:
 
     def analysis_options(self, locked: bool) -> None:
         s = self.s
+        with ui.expansion(tr("Saved analysis profiles"),icon="bookmark").classes("w-full panel"):
+            name=ui.input(tr("Profile name")).classes("w-full")
+            selection=ui.select(list(prefs.load()["profiles"]),label=tr("Select a profile")).classes("w-full")
+            def save_profile():
+                if JOBS.busy: return
+                try:
+                    prefs.save_profile(name.value,s.solver_choice,s.reaction_filter,s.workers)
+                    selection.set_options(list(prefs.load()["profiles"]))
+                    ui.notify(tr("Profile saved"),type="positive")
+                except ValueError as exc: ui.notify(str(exc),type="warning")
+            def apply_profile():
+                if JOBS.busy: return
+                try:
+                    profile=prefs.get_profile(selection.value)
+                    if profile["solver"]=="MOCK" and not mock_allowed(): raise ValueError("MOCK is not enabled.")
+                    s.solver_choice=profile["solver"]
+                    s.reaction_filter=profile["reaction_filter"];s.workers=profile["workers"]
+                    s.reset_downstream(3);s.touch();self.refresh()
+                    ui.notify(tr("Profile applied. Check solver and model before starting."),type="positive")
+                except ValueError as exc: ui.notify(str(exc),type="warning")
+            def delete_profile():
+                if JOBS.busy or not selection.value:return
+                prefs.delete_profile(selection.value)
+                selection.set_options(list(prefs.load()["profiles"]),value=None)
+            with ui.row().classes("gap-2 flex-wrap"):
+                ui.button(tr("Save profile"),on_click=save_profile).set_enabled(not locked)
+                ui.button(tr("Apply profile"),on_click=apply_profile).set_enabled(not locked)
+                ui.button(tr("Delete profile"),on_click=delete_profile).props("outline").set_enabled(not locked)
+
         with ui.element("div").classes("panel"):
-            ui.label("Altered reaction selection").classes("t-h2")
+            ui.label(tr("Altered reaction selection")).classes("t-h2")
             ui.label("Which reactions count as altered between the groups and feed the reporter-like pathway "
                      "analysis.").classes("t-body")
             with ui.column().classes("gap-3 w-full q-mt-sm"):
@@ -628,14 +820,14 @@ class Wizard:
                             "BH correction across ~13,000 reactions is very conservative; with small cohorts it "
                             "often leaves no altered reactions for the pathway analysis.", locked,
                             current=s.reaction_filter, pick=self.pick_filter)
-            with ui.expansion("Run efficiency", icon="speed").classes("w-full q-mt-sm"):
+            with ui.expansion(tr("Run efficiency"), icon="speed").classes("w-full q-mt-sm"):
                 with ui.row().classes("items-center gap-4 flex-wrap"):
-                    ui.label("Adaptive resource management").classes("t-h3")
+                    ui.label(tr("Adaptive resource management")).classes("t-h3")
                     from resource_manager import cpu_slots
                     limits = {0: "Adaptive (automatic)", **{i: str(i) for i in range(1, cpu_slots()+1)}}
                     if s.workers and s.workers not in limits:
                         limits[s.workers] = str(s.workers)
-                    toggle = ui.select(limits, value=s.workers or 0, label="Worker limit",
+                    toggle = ui.select(limits, value=s.workers or 0, label=tr("Worker limit"),
                                        on_change=lambda e: setattr(s, "workers", int(e.value) or None)) \
                         .classes("min-w-[200px]")
                     toggle.set_enabled(not locked)
@@ -693,7 +885,7 @@ class Wizard:
                          "Ready (small iMAT test passed)." if status.get("ready") else "Not ready. See warning below.").classes("t-small")
                 async def recheck():
                     await self.check_optional_solver(key)
-                ui.button("Check again" if status else "Check solver", icon="refresh",
+                ui.button(tr("Check again") if status else "Check solver", icon="refresh",
                           on_click=recheck).props("outline dense").set_enabled(not locked and not (status or {}).get("restart_required"))
                 if status and not status.get("package"):
                     async def install():
@@ -779,8 +971,8 @@ class Wizard:
                 self.refresh()
 
         with ui.row().classes("gap-2 flex-wrap"):
-            ui.button("Browse", icon="folder_open", on_click=browse).props("outline").set_enabled(not disabled)
-            ui.button("Connect and verify", icon="fact_check", on_click=connect).set_enabled(
+            ui.button(tr("Browse"), icon="folder_open", on_click=browse).props("outline").set_enabled(not disabled)
+            ui.button(tr("Connect and verify"), icon="fact_check", on_click=connect).set_enabled(
                 not disabled and bool((status or {}).get("package")))
         if not (status or {}).get("package"):
             ui.label("Install the Python package first, then restart iMAT.").classes("t-small")
@@ -956,7 +1148,7 @@ class Wizard:
                              f"({self.workers_text(job)}), then runs Fisher tests, the reporter-like pathway "
                              "analysis and three plots.").classes("t-body")
                 if not JOBS.busy:
-                    start = ui.button("Start analysis" if not job else "Start again", icon="play_arrow",
+                    start = ui.button(tr("Start analysis") if not job else "Start again", icon="play_arrow",
                                       on_click=self.start_baseline).props("unelevated size=md").classes("btn-primary")
                     start.set_enabled(s.groups_ready() and s.solver_ready())
             if JOBS.busy and JOBS.current.kind != "baseline":
@@ -997,7 +1189,8 @@ class Wizard:
 
     def start_baseline(self) -> None:
         s = self.s
-        if JOBS.busy:
+        from science_runtime import busy as science_busy
+        if science_busy() or JOBS.busy:
             ui.notify("Another analysis is already running.", type="warning")
             return
         if not s.solver_ready():
@@ -1070,7 +1263,7 @@ class Wizard:
                              "is set to 0, iMAT is rerun for the case samples, and the controls stay exactly as "
                              "they are.").classes("t-body")
                 with ui.row().classes("gap-2"):
-                    ui.button("New analysis", icon="restart_alt", on_click=self.new_analysis).props("flat")
+                    ui.button(tr("New analysis"), icon="restart_alt", on_click=self.new_analysis).props("flat")
                     ui.button("Add a target list", on_click=lambda: self.go(6)) \
                         .props("unelevated icon-right=arrow_forward").classes("btn-primary")
 
@@ -1101,26 +1294,26 @@ class Wizard:
                      "values become 0 (low), iMAT is solved again for the case samples, and the "
                      f"{s.control_label} vectors are reused unchanged. Then Fisher and reporter-like analyses "
                      "are repeated.").classes("t-body")
-            with ui.expansion("Target list format", icon="table_view").classes("w-full"):
+            with ui.expansion(tr("Target list format"), icon="table_view").classes("w-full"):
                 views.example_table(*views.TARGETS_EXAMPLE)
-                ui.label("Tab-separated columns sample_id and gene_id; reason is optional. Genes must map to "
+                ui.label("CSV, TSV or XLSX columns sample_id and gene_id; reason is optional. Genes must map to "
                          "Human-GEM; control samples are rejected.").classes("t-small")
             if not locked:
                 with ui.row().classes("w-full gap-4 items-stretch flex-wrap q-mt-sm"):
                     with ui.element("div").classes("dropzone").style("flex: 1 1 300px; min-width: 0"):
                         ui.upload(label="Drop a target list here or click to browse", auto_upload=True,
                                   on_upload=self.targets_uploaded) \
-                            .props('accept=".tsv,.txt" flat bordered=false hide-upload-btn').classes("w-full")
+                            .props('accept=".tsv,.txt,.csv,.xlsx,.gz" flat bordered=false hide-upload-btn').classes("w-full")
                     with ui.column().classes("gap-2").style("flex: 1 1 300px; min-width: 0"):
-                        ui.label("Or use a file on this computer").classes("t-small")
+                        ui.label(tr("Or use a file on this computer")).classes("t-small")
                         field = ui.input(placeholder="/path/to/low_targets.tsv",
                                          value=self.path_inputs.get("targets", "")) \
                             .props("outlined dense clearable").classes("w-full")
                         field.on_value_change(lambda e: self.path_inputs.__setitem__("targets", e.value or ""))
                         with ui.row().classes("gap-2"):
-                            ui.button("Use this path", on_click=self.targets_path_used).props("outline")
+                            ui.button(tr("Use this path"), on_click=self.targets_path_used).props("outline")
                             if s.using_demo:
-                                ui.button("Use demo target list", icon="science",
+                                ui.button(tr("Use demo target list"), icon="science",
                                           on_click=lambda: self.set_targets(DEMO_TARGETS, None)).props("flat dense")
             if s.targets_path is not None:
                 with ui.row().classes("items-center gap-2 w-full q-mt-sm"):
@@ -1188,10 +1381,12 @@ class Wizard:
 
     async def set_targets(self, path: Path, name: str | None) -> None:
         s = self.s
-        s.targets_path, s.targets_name, s.targets_info, s.targets_error = path, name, None, None
+        s.targets_path, s.targets_name, s.targets_info, s.targets_error = path, name or path.name, None, None
         self.busy_targets = True
         self.refresh()
         try:
+            path = await run.io_bound(data_import.prepare_targets, path, s.upload_folder())
+            s.targets_path = path
             s.targets_info = await run.io_bound(core.inspect_targets, path, s.step2, s.metadata_path, s.control_label)
         except (core.InputError, OSError, ValueError, KeyError) as exc:
             s.targets_error = _plain_error(exc)
@@ -1201,7 +1396,8 @@ class Wizard:
 
     def start_targets(self) -> None:
         s = self.s
-        if JOBS.busy or s.optional_installing:
+        from science_runtime import busy as science_busy
+        if science_busy() or JOBS.busy or s.optional_installing:
             ui.notify("Another analysis is already running.", type="warning")
             return
         step2, metadata, baseline, targets = s.step2, s.metadata_path, s.baseline, s.targets_path
@@ -1252,40 +1448,39 @@ def _run_url(entry: dict) -> str:
 @ui.page("/history")
 def history() -> None:
     with frame("history"):
-        page_heading("Results history", "Every analysis saved in the results folder, newest first.")
+        page_heading(tr("Results history"), "Every analysis saved in the results folder, newest first.")
         with ui.row().classes("items-center gap-3 w-full flex-wrap"):
             ui.label(str(RESULTS_ROOT)).classes("t-path min-w-0").style("flex: 1 1 300px")
             if RESULTS_ROOT.is_dir():
-                ui.button("Open results folder", icon="folder_open",
+                ui.button(tr("Open results folder"), icon="folder_open",
                           on_click=lambda: views._open(RESULTS_ROOT)).props("outline")
-        container = ui.column().classes("w-full gap-4")
-
-        async def load() -> None:
-            try:
-                runs = await run.io_bound(core.list_runs, RESULTS_ROOT)
-            except Exception as exc:  # noqa: BLE001
-                container.clear()
-                with container:
-                    note("error", html.escape(str(exc)), title="The results folder could not be read")
-                return
+        all_runs=[]
+        with ui.row().classes("w-full gap-2 flex-wrap"):
+            search=ui.input(tr("Search runs"),on_change=lambda e:render()).classes("flex-1")
+            solver=ui.select(["",*REAL_SOLVERS,"MOCK"],value="",label=tr("All solvers"),on_change=lambda e:render()).classes("min-w-[150px]")
+            status=ui.select(["","complete","failed","cancelled","running","interrupted","incomplete","unreadable"],value="",label=tr("All statuses"),on_change=lambda e:render()).classes("min-w-[150px]")
+            kind=ui.select(["","expression_only","target_zeroed"],value="",label=tr("All workflows"),on_change=lambda e:render()).classes("min-w-[150px]")
+        container=ui.column().classes("w-full gap-4")
+        def render():
+            live=next((r["path"] for r in all_runs if r.get("status")=="running"),None) if JOBS.busy else None
+            entries=[dict(r,status="interrupted") if r.get("status")=="running" and r["path"]!=live else r for r in all_runs]
+            runs=data_import.filter_runs(entries,search.value or "",solver.value or "",status.value or "",kind.value or "")
             container.clear()
             with container:
                 if not runs:
-                    with ui.element("div").classes("empty"):
-                        ui.icon("inventory_2")
-                        ui.label("No analyses yet").classes("t-h3 q-mt-sm")
-                        ui.label("Finished and incomplete runs appear here.").classes("t-small")
-                        ui.button("Start a new analysis", icon="add", on_click=lambda: ui.navigate.to("/")) \
-                            .props("unelevated").classes("btn-primary q-mt-md")
+                    ui.label(tr("No matching runs") if all_runs else tr("No analyses yet")).classes("t-h3")
                 else:
-                    ui.label(f"{len(runs)} run" + ("" if len(runs) == 1 else "s")).classes("t-small")
-                    views.run_list(runs, _run_url)
-
-        with container:
-            with ui.row().classes("items-center gap-2"):
-                ui.spinner(size="sm")
-                ui.label("Reading the results folder…").classes("t-small")
-        ui.timer(0.01, load, once=True)
+                    ui.label(f"{len(runs)} / {len(all_runs)} runs").classes("t-small")
+                    views.run_list(runs,_run_url)
+        async def load():
+            try:
+                all_runs[:]=await run.io_bound(core.list_runs,RESULTS_ROOT)
+                render()
+            except Exception as exc:
+                container.clear()
+                with container: note("error",html.escape(str(exc)),title="The results folder could not be read")
+        with container: ui.spinner(size="sm")
+        ui.timer(0.01,load,once=True)
 
 
 def _no_significant_pathways(runs: list[dict]) -> bool:
@@ -1297,7 +1492,7 @@ def _no_significant_pathways(runs: list[dict]) -> bool:
 @ui.page("/examples")
 async def examples() -> None:
     with frame("examples"):
-        page_heading("Example results", "A finished analysis of the bundled demo cohort, so you can see what the "
+        page_heading(tr("Example results"), "A finished analysis of the bundled demo cohort, so you can see what the "
                      "tool produces before running your own data.")
         note("info", html.escape(EXAMPLE_LABEL) + ". These are not biological or clinical findings.",
              title="Synthetic data")
@@ -1420,7 +1615,7 @@ def _continue_from(entry: dict) -> None:
 @ui.page("/help")
 def help_page() -> None:
     with frame("help"):
-        page_heading("Help", "What the tool does, what it needs, and how to read the results.")
+        page_heading(tr("Help"), "What the tool does, what it needs, and how to read the results.")
         with ui.element("div").classes("panel help"):
             ui.html("""
 <h3 style="margin-top:0">What the tool does</h3>
@@ -1448,7 +1643,7 @@ and one case group. The case label can be any name, for example Parkinson; "ad" 
 <code>reason</code>.</li>
 </ul>
 """, sanitize=False)
-            with ui.expansion("File format examples", icon="table_view").classes("w-full"):
+            with ui.expansion(tr("File format examples"), icon="table_view").classes("w-full"):
                 views.format_examples()
             ui.html(f"""
 <h3>Solver</h3>
