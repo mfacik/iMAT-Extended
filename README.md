@@ -40,4 +40,10 @@ Small-scale native solver tests, scheduler regression tests, and model integrity
 
 The original application, upstream authorship, and Git history are preserved. The iMAT application retains its upstream GNU GPL v3 license. Human-GEM and other third-party components retain their respective licenses.
 
-iMAT-Extended is intended for research and educational use, not clinical diagnosis.
+## Development History
+
+iMAT-Extended is under active development, with ongoing improvements in scientific functionality, computational performance, numerical reliability, usability, and reproducibility.
+
+For a detailed record of implemented features, methodological improvements, bug fixes, dependency changes, and validation results, see the [CHANGELOG](CHANGELOG.md).
+
+Development updates are distinguished from formally validated releases. Experimental features and known limitations are documented separately.
